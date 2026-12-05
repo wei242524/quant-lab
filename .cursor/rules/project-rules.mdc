@@ -1,3 +1,7 @@
+---
+description: quant-lab project rules (always apply)
+alwaysApply: true
+---
 # quant-lab Project Rules
 
 This project is a personal fork of Vibe-Trading (HKUDS), used to quickly screen and validate trading strategies.
