@@ -30,6 +30,9 @@ class ScreeningPolicy:
     default_start_date: str = "2017-10-10"
     default_evaluation_start_date: str = "2018-01-01"
     initial_cash: float = 1_000_000
+    min_round_trips: int = 10
+    # PASS iff gate passes AND strategy Sharpe > benchmark Sharpe
+    # AND round_trips >= min_round_trips; else REJECT (or VOID on gate/errors).
 
 
 SCREENING = ScreeningPolicy()

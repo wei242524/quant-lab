@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import asdict
@@ -18,8 +19,20 @@ from src.core.state import RunStateStore
 from src.tools.backtest_tool import run_backtest
 from src.tools.path_utils import FileRoots
 
-from lab.screening.gate import GateResult, check_run
+from lab.screening.gate import check_run
 from lab.screening.policy import SCREENING, ScreeningPolicy
+from lab.screening.scorecard import Scorecard, score_run, verdict_exit_code
+
+_IDEA_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+class TrialFailed(Exception):
+    """Raised when a screening trial fails after its run directory exists."""
+
+    def __init__(self, run_dir: Path, cause: BaseException) -> None:
+        self.run_dir = Path(run_dir)
+        self.cause = cause
+        super().__init__(str(cause))
 
 
 def build_config(
@@ -54,6 +67,14 @@ def build_config(
     }
 
 
+def validate_idea(idea: str) -> str:
+    if not _IDEA_RE.fullmatch(idea):
+        raise ValueError(
+            f"invalid idea {idea!r}: use lowercase letters, digits, and hyphens only"
+        )
+    return idea
+
+
 def _policy_as_dict(policy: ScreeningPolicy) -> dict[str, Any]:
     payload = asdict(policy)
     for key, value in list(payload.items()):
@@ -62,14 +83,6 @@ def _policy_as_dict(policy: ScreeningPolicy) -> dict[str, Any]:
         elif isinstance(value, tuple):
             payload[key] = list(value)
     return payload
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _repo_root() -> Path:
@@ -100,11 +113,13 @@ def _git_snapshot(repo: Path) -> tuple[str | None, bool]:
 def run_screening(
     strategy_path: Path,
     codes: list[str],
+    idea: str,
     start_date: str | None = None,
     evaluation_start_date: str | None = None,
     policy: ScreeningPolicy = SCREENING,
-) -> tuple[Path, GateResult]:
-    """Create a normal run dir, execute the backtest, and gate the artifacts."""
+) -> tuple[Path, Scorecard]:
+    """Create a normal run dir, execute the backtest, gate and score it."""
+    idea = validate_idea(idea)
     strategy_path = Path(strategy_path).expanduser().resolve()
     if not strategy_path.is_file():
         raise ValueError(f"strategy file does not exist: {strategy_path}")
@@ -117,45 +132,59 @@ def run_screening(
         start_date=start_date,
         evaluation_start_date=evaluation_start_date,
     )
+
     runs_dir = get_runs_dir()
     runs_dir.mkdir(parents=True, exist_ok=True)
     run_dir = RunStateStore().create_run_dir(runs_dir)
 
-    (run_dir / "config.json").write_text(
-        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    strategy_bytes = strategy_path.read_bytes()
-    (run_dir / "code" / "signal_engine.py").write_bytes(strategy_bytes)
+    try:
+        (run_dir / "config.json").write_text(
+            json.dumps(config, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        strategy_bytes = strategy_path.read_bytes()
+        (run_dir / "code" / "signal_engine.py").write_bytes(strategy_bytes)
 
-    strategy_sha = hashlib.sha256(strategy_bytes).hexdigest()
-    commit, dirty = _git_snapshot(_repo_root())
-    meta = {
-        "strategy_path": str(strategy_path),
-        "strategy_sha256": strategy_sha,
-        "policy": _policy_as_dict(policy),
-        "repo_git_commit": commit,
-        "repo_dirty": dirty,
-        "created_at_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        "codes": list(codes),
-        "start_date": config["start_date"],
-        "evaluation_start_date": config["evaluation_start_date"],
-        "end_date": config["end_date"],
-    }
-    (run_dir / "lab_meta.json").write_text(
-        json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+        strategy_sha = hashlib.sha256(strategy_bytes).hexdigest()
+        commit, dirty = _git_snapshot(_repo_root())
+        meta = {
+            "idea": idea,
+            "strategy_path": str(strategy_path),
+            "strategy_sha256": strategy_sha,
+            "policy": _policy_as_dict(policy),
+            "repo_git_commit": commit,
+            "repo_dirty": dirty,
+            "created_at_utc": datetime.now(timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "codes": list(codes),
+            "start_date": config["start_date"],
+            "evaluation_start_date": config["evaluation_start_date"],
+            "end_date": config["end_date"],
+        }
+        (run_dir / "lab_meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
-    roots = FileRoots.from_config(get_env_config().api)
-    run_backtest(str(run_dir), roots=roots)
+        roots = FileRoots.from_config(get_env_config().api)
+        run_backtest(str(run_dir), roots=roots)
 
-    gate = check_run(run_dir, policy)
-    (run_dir / "lab_gate.json").write_text(
-        json.dumps(gate.to_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    return run_dir, gate
+        gate = check_run(run_dir, policy)
+        (run_dir / "lab_gate.json").write_text(
+            json.dumps(gate.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        card = score_run(run_dir, policy)
+        (run_dir / "lab_scorecard.json").write_text(
+            json.dumps(card.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return run_dir, card
+    except Exception as exc:
+        raise TrialFailed(run_dir, exc) from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -163,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m lab.screening.run",
         description="Deterministic screening-zone backtest (no LLM).",
     )
+    parser.add_argument("--idea", required=True, help="Idea slug: [a-z0-9-]+")
     parser.add_argument("--strategy", required=True, type=Path, help="Path to SignalEngine .py")
     parser.add_argument(
         "--codes",
@@ -183,22 +213,28 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if code else 0
 
     try:
-        run_dir, gate = run_screening(
+        validate_idea(args.idea)
+        run_dir, card = run_screening(
             args.strategy,
             args.codes,
+            idea=args.idea,
             start_date=args.start_date,
             evaluation_start_date=args.evaluation_start_date,
         )
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
-    except Exception as exc:  # noqa: BLE001 — surface unexpected setup failures as bad args/void
+    except TrialFailed as exc:
+        print(str(exc.run_dir))
+        print(json.dumps({"error": str(exc.cause)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
 
     print(str(run_dir))
-    print(json.dumps(gate.to_dict(), indent=2, ensure_ascii=False))
-    return 0 if gate.passed else 1
+    print(json.dumps(card.to_dict(), indent=2, ensure_ascii=False))
+    return verdict_exit_code(card.verdict)
 
 
 if __name__ == "__main__":

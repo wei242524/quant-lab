@@ -7,11 +7,13 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from lab.screening.policy import SCREENING, ScreeningPolicy
-from lab.screening.run import build_config, run_screening
+from lab.screening.run import build_config, main, run_screening
+from lab.screening.scorecard import compute_equity_stats
 
 
 def test_end_date_okx_stamp_close_within_cutoff() -> None:
@@ -61,46 +63,59 @@ def test_build_config_passes_backtest_schema() -> None:
 def test_run_screening_rejects_missing_and_non_py(tmp_path: Path) -> None:
     missing = tmp_path / "nope.py"
     with pytest.raises(ValueError, match="does not exist"):
-        run_screening(missing, ["BTC-USDT"])
+        run_screening(missing, ["BTC-USDT"], idea="demo")
 
     not_py = tmp_path / "strategy.txt"
     not_py.write_text("class SignalEngine: pass\n", encoding="utf-8")
     with pytest.raises(ValueError, match=r"\.py"):
-        run_screening(not_py, ["BTC-USDT"])
+        run_screening(not_py, ["BTC-USDT"], idea="demo")
 
 
 def _write_passing_artifacts(run_dir: Path) -> None:
-    """Minimal artifacts that satisfy the screening gate (used by monkeypatch)."""
     artifacts = run_dir / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
     (run_dir / "state.json").write_text(json.dumps({"status": "success"}), encoding="utf-8")
 
-    idx = pd.DatetimeIndex(
-        [
-            datetime(2022, 12, 28, 16, 0, 0),
-            datetime(2022, 12, 29, 16, 0, 0),
-            datetime(2022, 12, 30, 16, 0, 0),
-        ],
-        name="trade_date",
-    )
+    n = 40
+    idx = pd.date_range("2018-01-01 16:00:00", periods=n, freq="D")
+    rng = np.random.default_rng(0)
+    rets = 0.002 + 0.01 * rng.standard_normal(n)
+    strat = 1_000_000 * np.cumprod(1.0 + rets)
+    bench = np.full(n, 1_000_000.0)
+    equity = pd.DataFrame({"equity": strat, "benchmark_equity": bench}, index=idx)
+    equity["ret"] = equity["equity"].pct_change().fillna(0.0)
+    equity["drawdown"] = 0.0
+    equity["active_ret"] = 0.0
+    equity.index.name = "timestamp"
+    equity.to_csv(artifacts / "equity.csv")
+
     ohlcv = pd.DataFrame(
         {
-            "open": [100.0, 101.0, 102.0],
-            "high": [101.0, 102.0, 103.0],
-            "low": [99.0, 100.0, 101.0],
-            "close": [100.5, 101.5, 102.5],
-            "volume": [1.0, 1.0, 1.0],
+            "open": strat,
+            "high": strat + 1,
+            "low": strat - 1,
+            "close": strat,
+            "volume": np.ones(n),
         },
         index=idx,
     )
+    ohlcv.index.name = "trade_date"
     ohlcv.to_csv(artifacts / "ohlcv_BTC-USDT.csv")
-    pos = pd.DataFrame({"BTC-USDT": [1.0, 1.0, 1.0]}, index=idx)
+
+    pos = pd.DataFrame({"BTC-USDT": np.ones(n)}, index=idx)
     pos.index.name = "timestamp"
     pos.to_csv(artifacts / "positions.csv")
     pos.to_csv(artifacts / "target_positions.csv")
+
+    stats = compute_equity_stats(equity["equity"], 1_000_000.0, 365)
+    bench_stats = compute_equity_stats(equity["benchmark_equity"], 1_000_000.0, 365)
     pd.DataFrame(
         [
             {
+                "total_return": stats["total_return"],
+                "sharpe": stats["sharpe"],
+                "max_drawdown": stats["max_drawdown"],
+                "benchmark_return": bench_stats["total_return"],
                 "crypto_maker_rate": SCREENING.fee_per_side,
                 "crypto_taker_rate": SCREENING.fee_per_side,
                 "benchmark_kind": "external",
@@ -109,16 +124,53 @@ def _write_passing_artifacts(run_dir: Path) -> None:
             }
         ]
     ).to_csv(artifacts / "metrics.csv", index=False)
+
+    trade_rows = []
+    for i in range(12):
+        entry = idx[i]
+        exit_ = idx[i + 1]
+        trade_rows.append(
+            {
+                "timestamp": pd.Timestamp(entry).isoformat(),
+                "code": "BTC-USDT",
+                "side": "buy",
+                "price": float(strat[i]),
+                "qty": 1.0,
+                "reason": "signal",
+                "pnl": 0.0,
+                "holding_days": 0,
+                "holding_bars": 0.0,
+                "return_pct": 0.0,
+                "event": "entry",
+            }
+        )
+        trade_rows.append(
+            {
+                "timestamp": pd.Timestamp(exit_).isoformat(),
+                "code": "BTC-USDT",
+                "side": "sell",
+                "price": float(strat[i + 1]),
+                "qty": 1.0,
+                "reason": "end_of_backtest" if i == 11 else "signal",
+                "pnl": 1.0,
+                "holding_days": 1,
+                "holding_bars": 1.0,
+                "return_pct": 1.0,
+                "event": "exit",
+            }
+        )
+    pd.DataFrame(trade_rows).to_csv(artifacts / "trades.csv", index=False)
+
     fill = {
         "symbol": "BTC-USDT",
-        "timestamp": "2022-12-30T16:00:00",
-        "bar_idx": 2,
+        "timestamp": pd.Timestamp(idx[-1]).isoformat(),
+        "bar_idx": n - 1,
         "action": "open",
         "signed_quantity": 1.0,
-        "notional": 102.0,
-        "execution_price": 102.0,
+        "notional": float(strat[-1]),
+        "execution_price": float(strat[-1]),
         "fee": 0.0,
-        "margin": 102.0,
+        "margin": float(strat[-1]),
         "reason": "signal",
         "holding_bars": None,
     }
@@ -133,6 +185,7 @@ def test_run_screening_writes_expected_files(tmp_path: Path, monkeypatch: pytest
 
     runs_root = tmp_path / "runs"
     monkeypatch.setattr("lab.screening.run.get_runs_dir", lambda: runs_root)
+    monkeypatch.setattr("lab.screening.trials.get_runs_dir", lambda: runs_root)
 
     def fake_run_backtest(run_dir: str, *, roots) -> str:  # noqa: ANN001
         _write_passing_artifacts(Path(run_dir))
@@ -145,8 +198,8 @@ def test_run_screening_writes_expected_files(tmp_path: Path, monkeypatch: pytest
     )
     monkeypatch.setattr("lab.screening.run.get_env_config", lambda: type("C", (), {"api": object()})())
 
-    run_dir, gate = run_screening(strategy, ["BTC-USDT"])
-    assert gate.passed is True
+    run_dir, card = run_screening(strategy, ["BTC-USDT"], idea="ma-cross")
+    assert card.verdict == "PASS"
     assert run_dir.parent == runs_root
 
     cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
@@ -159,13 +212,51 @@ def test_run_screening_writes_expected_files(tmp_path: Path, monkeypatch: pytest
 
     meta = json.loads((run_dir / "lab_meta.json").read_text(encoding="utf-8"))
     assert meta["strategy_sha256"] == expected_sha
+    assert meta["idea"] == "ma-cross"
     assert meta["codes"] == ["BTC-USDT"]
     assert meta["end_date"] == SCREENING.end_date
     assert "policy" in meta and meta["policy"]["cutoff_utc"].startswith("2023-01-01")
 
     gate_disk = json.loads((run_dir / "lab_gate.json").read_text(encoding="utf-8"))
     assert gate_disk["passed"] is True
-    assert gate_disk["run_dir"] == str(run_dir)
+    score_disk = json.loads((run_dir / "lab_scorecard.json").read_text(encoding="utf-8"))
+    assert score_disk["verdict"] == "PASS"
+    assert score_disk["idea"] == "ma-cross"
+
+
+def test_cli_invalid_idea_exit_2() -> None:
+    assert main(["--idea", "Bad_Idea", "--strategy", "x.py", "--codes", "BTC-USDT"]) == 2
+
+
+def test_cli_exception_after_run_dir_exit_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    strategy = tmp_path / "s.py"
+    strategy.write_text("class SignalEngine:\n    pass\n", encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    monkeypatch.setattr("lab.screening.run.get_runs_dir", lambda: runs_root)
+
+    def boom(run_dir: str, *, roots):  # noqa: ANN001
+        raise RuntimeError("engine exploded")
+
+    monkeypatch.setattr("lab.screening.run.run_backtest", boom)
+    monkeypatch.setattr(
+        "lab.screening.run.FileRoots.from_config",
+        classmethod(lambda cls, config: object()),
+    )
+    monkeypatch.setattr("lab.screening.run.get_env_config", lambda: type("C", (), {"api": object()})())
+
+    code = main(
+        [
+            "--idea",
+            "demo",
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+        ]
+    )
+    assert code == 1
+    created = list(runs_root.iterdir())
+    assert len(created) == 1
 
 
 def test_policy_screening_defaults() -> None:
@@ -176,3 +267,4 @@ def test_policy_screening_defaults() -> None:
     assert SCREENING.default_start_date == "2017-10-10"
     assert SCREENING.default_evaluation_start_date == "2018-01-01"
     assert SCREENING.initial_cash == 1_000_000
+    assert SCREENING.min_round_trips == 10
