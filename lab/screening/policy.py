@@ -21,5 +21,15 @@ class ScreeningPolicy:
     # Whitelist of fill reasons the gate knows how to validate.
     accepted_fill_reasons: tuple[str, ...] = ("signal", "end_of_backtest")
 
+    # Deterministic screening-run defaults (stage 2).
+    source: str = "okx"
+    interval: str = "1D"
+    # Daily OKX bars are stamped at the open (16:00 UTC). One calendar day
+    # before the cutoff keeps max_open + 1D <= cutoff_utc.
+    end_date: str = "2022-12-30"
+    default_start_date: str = "2017-10-10"
+    default_evaluation_start_date: str = "2018-01-01"
+    initial_cash: float = 1_000_000
+
 
 SCREENING = ScreeningPolicy()
