@@ -177,9 +177,19 @@ def _write_passing_artifacts(run_dir: Path) -> None:
     (artifacts / "fills.jsonl").write_text(json.dumps(fill) + "\n", encoding="utf-8")
 
 
+_VALID_STRATEGY = """\
+import pandas as pd
+
+
+class SignalEngine:
+    def generate(self, data_map):
+        return {code: pd.Series(0.0, index=frame.index) for code, frame in data_map.items()}
+"""
+
+
 def test_run_screening_writes_expected_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     strategy = tmp_path / "my_strategy.py"
-    strategy_src = "class SignalEngine:\n    def generate(self, data_map):\n        return {}\n"
+    strategy_src = _VALID_STRATEGY
     strategy.write_text(strategy_src, encoding="utf-8")
     expected_sha = hashlib.sha256(strategy_src.encode("utf-8")).hexdigest()
 
@@ -230,7 +240,7 @@ def test_cli_invalid_idea_exit_2() -> None:
 
 def test_cli_exception_after_run_dir_exit_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     strategy = tmp_path / "s.py"
-    strategy.write_text("class SignalEngine:\n    pass\n", encoding="utf-8")
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
     runs_root = tmp_path / "runs"
     monkeypatch.setattr("lab.screening.run.get_runs_dir", lambda: runs_root)
 
@@ -257,6 +267,40 @@ def test_cli_exception_after_run_dir_exit_1(tmp_path: Path, monkeypatch: pytest.
     assert code == 1
     created = list(runs_root.iterdir())
     assert len(created) == 1
+
+
+def test_cli_codecheck_failure_exit_2_no_run_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy = tmp_path / "bad.py"
+    strategy.write_text(
+        "import requests\nclass SignalEngine:\n    def generate(self, data_map):\n        return {}\n",
+        encoding="utf-8",
+    )
+    runs_root = tmp_path / "runs"
+    monkeypatch.setattr("lab.screening.run.get_runs_dir", lambda: runs_root)
+    created_before = False
+
+    def should_not_create(*args, **kwargs):  # noqa: ANN002, ANN003
+        nonlocal created_before
+        created_before = True
+        raise AssertionError("create_run_dir must not be called after codecheck failure")
+
+    monkeypatch.setattr("lab.screening.run.RunStateStore.create_run_dir", should_not_create)
+
+    code = main(
+        [
+            "--idea",
+            "demo",
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+        ]
+    )
+    assert code == 2
+    assert created_before is False
+    assert not runs_root.exists() or list(runs_root.iterdir()) == []
 
 
 def test_policy_screening_defaults() -> None:

@@ -1,0 +1,1 @@
+Single asset. Compute the 20-day and 50-day simple moving averages of the close. Hold 100% (weight 1.0) when the 20-day SMA is above the 50-day SMA, otherwise hold 0. Before 50 bars of history exist, hold 0.
