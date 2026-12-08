@@ -1,0 +1,30 @@
+cmc_symbol,coin_name,pairs_used,first_date,last_date,max_gap_days,ended_early,covered,in_b_list,status
+BTC,Bitcoin,BTCUSDT,2018-01-01,2022-12-30,0,false,true,false,mapped
+XRP,XRP,XRPUSDT;XRPBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+ETH,Ethereum,ETHUSDT;ETHBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+BCH,Bitcoin Cash,BCCUSDT;BCCBTC;BCHABCUSDT;BCHABCBTC;BCHUSDT;BCHBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+ADA,Cardano,ADAUSDT;ADABTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+LTC,Litecoin,LTCUSDT;LTCBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+MIOTA,IOTA,IOTAUSDT;IOTABTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+XEM,NEM,XEMUSDT;XEMBTC,2018-03-20,2022-12-30,0,false,false,true,mapped
+DASH,Dash,DASHUSDT;DASHBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+XLM,Stellar,XLMUSDT;XLMBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+XMR,Monero,XMRUSDT;XMRBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+EOS,EOS,EOSUSDT;EOSBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+NEO,Neo,NEOUSDT;NEOBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+QTUM,Qtum,QTUMUSDT;QTUMBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+BTG,Bitcoin Gold,BTGUSDT;BTGBTC,2018-01-01,2022-10-24,0,true,true,true,mapped
+XVG,Verge,XVGUSDT;XVGBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+TRX,TRON,TRXUSDT;TRXBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+NANO,Nano,NANOUSDT;NANOBTC,2018-02-02,2022-01-24,0,true,false,true,mapped
+ETC,Ethereum Classic,ETCUSDT;ETCBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+BCC,BitConnect,,,,,false,false,true,not_on_binance
+LSK,Lisk,LSKUSDT;LSKBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
+OMG,OmiseGO,OMGUSDT;OMGBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+ICX,ICON,ICXUSDT;ICXBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+ARDR,Ardor,ARDRUSDT;ARDRBTC,2018-07-18,2022-12-30,0,false,false,true,mapped
+BTS,BitShares,BTSUSDT;BTSBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+PPT,Populous,PPTBTC,2018-01-01,2021-09-30,0,true,true,true,mapped
+ZEC,Zcash,ZECUSDT;ZECBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
+STRAT,Stratis,STRATUSDT;STRATBTC;STRAXUSDT;STRAXBTC,2018-01-01,2022-12-30,5,false,true,true,mapped
+WAVES,Waves,WAVESUSDT;WAVESBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
