@@ -58,6 +58,7 @@ def _write_config(run_dir: Path) -> None:
                 "commission": 0.005,
                 "slippage": 0.0,
                 "benchmark": "BTC-USDT",
+                "position_adjustment": "hold",
             }
         ),
         encoding="utf-8",
@@ -105,6 +106,8 @@ def _write_gate_ok_files(run_dir: Path, equity: pd.DataFrame, trades: pd.DataFra
                 "benchmark_kind": "external",
                 "benchmark_ticker": "BTC-USDT",
                 "benchmark_label": "BTC-USDT",
+                "dropped_target_adjustment_count": 0,
+                "unfilled_plan_rejections": 0,
             }
         ]
     ).to_csv(artifacts / "metrics.csv", index=False)
@@ -312,8 +315,12 @@ def test_corrupt_metrics_void(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     _write_gate_ok_files(run_dir, _growing_vs_flat(), _many_trades(12))
-    # Keep metrics valid for the gate; break equity so scoring fails closed.
-    (run_dir / "artifacts" / "equity.csv").write_text("timestamp,equity\n", encoding="utf-8")
+    # Keep equity timestamps so the gate's unified_last check still passes;
+    # drop benchmark_equity so scorecard fails closed after the gate.
+    equity = pd.read_csv(
+        run_dir / "artifacts" / "equity.csv", index_col=0, parse_dates=True
+    )
+    equity[["equity"]].to_csv(run_dir / "artifacts" / "equity.csv")
     card = score_run(run_dir)
     assert card.verdict == "VOID"
     assert card.reasons == ["SCORECARD_ERROR"]
@@ -430,3 +437,59 @@ def test_t_stat_formula(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     card = score_run(run_dir)
     assert card.years is not None and card.t_stat is not None
     assert card.t_stat == pytest.approx(card.strategy["sharpe"] * np.sqrt(card.years))
+
+
+def test_scorecard_reports_adjustment_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
+    run_dir = tmp_path / "run"
+    _write_lab_meta(run_dir)
+    equity = _growing_vs_flat(40)
+    _write_gate_ok_files(run_dir, equity, _many_trades(12))
+
+    # Add an early-ending symbol and an end_of_backtest close at unified_last.
+    artifacts = run_dir / "artifacts"
+    unified_last = equity.index[-1]
+    early_last = equity.index[10]
+    early = pd.DataFrame(
+        {
+            "open": [10.0, 11.0],
+            "high": [12.0, 13.0],
+            "low": [9.0, 10.0],
+            "close": [10.5, 11.5],
+            "volume": [1.0, 1.0],
+        },
+        index=pd.DatetimeIndex([equity.index[9], early_last], name="trade_date"),
+    )
+    early.to_csv(artifacts / "ohlcv_EARLY-USDT.csv")
+
+    metrics = pd.read_csv(artifacts / "metrics.csv")
+    metrics.loc[0, "dropped_target_adjustment_count"] = 0
+    metrics.loc[0, "unfilled_plan_rejections"] = 7
+    metrics.to_csv(artifacts / "metrics.csv", index=False)
+
+    existing = (artifacts / "fills.jsonl").read_text(encoding="utf-8")
+    early_fill = {
+        "symbol": "EARLY-USDT",
+        "timestamp": pd.Timestamp(unified_last).isoformat(),
+        "bar_idx": len(equity) - 1,
+        "action": "close",
+        "signed_quantity": -1.0,
+        "notional": 11.5,
+        "execution_price": 11.5,
+        "fee": 0.0,
+        "margin": 11.5,
+        "reason": "end_of_backtest",
+        "holding_bars": None,
+    }
+    (artifacts / "fills.jsonl").write_text(
+        existing + json.dumps(early_fill) + "\n",
+        encoding="utf-8",
+    )
+
+    card = score_run(run_dir)
+    assert card.verdict == "PASS"
+    assert card.dropped_target_adjustments == 0
+    assert card.unfilled_plan_rejections == 7
+    assert card.ended_early_closes == 1

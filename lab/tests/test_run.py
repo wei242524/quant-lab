@@ -40,6 +40,8 @@ def test_build_config_uses_policy_dates_and_fees() -> None:
     assert cfg["benchmark"] == SCREENING.benchmark
     assert cfg["source"] == "okx"
     assert cfg["interval"] == "1D"
+    assert cfg["position_adjustment"] == SCREENING.position_adjustment
+    assert cfg["position_adjustment"] == "hold"
 
 
 def test_build_config_rejects_empty_codes() -> None:
@@ -137,6 +139,8 @@ def _write_passing_artifacts(run_dir: Path) -> None:
                 "benchmark_kind": "external",
                 "benchmark_ticker": SCREENING.benchmark,
                 "benchmark_label": SCREENING.benchmark,
+                "dropped_target_adjustment_count": 0,
+                "unfilled_plan_rejections": 0,
             }
         ]
     ).to_csv(artifacts / "metrics.csv", index=False)
@@ -551,6 +555,7 @@ def test_policy_screening_defaults() -> None:
     assert SCREENING.initial_cash == 1_000_000
     assert SCREENING.min_round_trips == 10
     assert SCREENING.max_configs_per_idea == 3
+    assert SCREENING.position_adjustment == "hold"
 
 
 def _patch_printing_backtest(

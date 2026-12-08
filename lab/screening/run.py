@@ -66,6 +66,8 @@ def build_config(
         "commission": fee,
         "slippage": policy.slippage,
         "benchmark": policy.benchmark,
+        # Engine schema key (BacktestConfigSchema / BaseEngine.__init__).
+        "position_adjustment": policy.position_adjustment,
     }
 
 

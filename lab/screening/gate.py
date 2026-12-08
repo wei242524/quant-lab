@@ -57,12 +57,148 @@ def check_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> GateResult:
     violations.extend(_check_no_short(run_dir, policy))
     violations.extend(_check_costs(run_dir, policy))
     violations.extend(_check_benchmark(run_dir, policy))
+    violations.extend(_check_position_adjustment(run_dir, policy))
+    violations.extend(_check_dropped_target_adjustments(run_dir))
     violations.extend(_check_fill_price(run_dir, policy))
     return GateResult(
         run_dir=str(run_dir),
         passed=len(violations) == 0,
         violations=violations,
     )
+
+
+def _check_position_adjustment(
+    run_dir: Path, policy: ScreeningPolicy
+) -> list[Violation]:
+    """Require config.json position_adjustment to match policy (fail closed)."""
+    config_path = run_dir / "config.json"
+    try:
+        if not config_path.is_file():
+            return [
+                Violation(
+                    code="POSITION_ADJUSTMENT",
+                    message="config.json is missing",
+                    detail={"path": str(config_path)},
+                )
+            ]
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if "position_adjustment" not in config:
+            return [
+                Violation(
+                    code="POSITION_ADJUSTMENT",
+                    message="config.json missing position_adjustment",
+                    detail={"path": str(config_path)},
+                )
+            ]
+        value = config.get("position_adjustment")
+        expected = policy.position_adjustment
+        if value != expected:
+            return [
+                Violation(
+                    code="POSITION_ADJUSTMENT",
+                    message=(
+                        f"position_adjustment={value!r} does not equal "
+                        f"policy value {expected!r}"
+                    ),
+                    detail={"value": value, "expected": expected},
+                )
+            ]
+        return []
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        return [
+            Violation(
+                code="POSITION_ADJUSTMENT_ERROR",
+                message=f"failed to read position_adjustment: {exc}",
+                detail={"path": str(config_path), "error": type(exc).__name__},
+            )
+        ]
+
+
+def _check_dropped_target_adjustments(run_dir: Path) -> list[Violation]:
+    """Require metrics.csv dropped_target_adjustment_count == 0 (fail closed)."""
+    metrics_path = run_dir / "artifacts" / "metrics.csv"
+    try:
+        if not metrics_path.is_file():
+            return [
+                Violation(
+                    code="DROPPED_TARGET_ADJUSTMENTS",
+                    message="metrics.csv is missing",
+                    detail={"path": str(metrics_path)},
+                )
+            ]
+        metrics = pd.read_csv(metrics_path)
+        if metrics.empty:
+            return [
+                Violation(
+                    code="DROPPED_TARGET_ADJUSTMENTS",
+                    message="metrics.csv is empty",
+                    detail={"path": str(metrics_path)},
+                )
+            ]
+        if "dropped_target_adjustment_count" not in metrics.columns:
+            return [
+                Violation(
+                    code="DROPPED_TARGET_ADJUSTMENTS",
+                    message="metrics.csv missing dropped_target_adjustment_count",
+                    detail={"path": str(metrics_path)},
+                )
+            ]
+        count = int(metrics.iloc[0]["dropped_target_adjustment_count"])
+        if count != 0:
+            return [
+                Violation(
+                    code="DROPPED_TARGET_ADJUSTMENTS",
+                    message=(
+                        f"dropped_target_adjustment_count={count} must be 0 "
+                        f"(hold mode must not silently drop same-direction resizes)"
+                    ),
+                    detail={"dropped_target_adjustment_count": count},
+                )
+            ]
+        return []
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        return [
+            Violation(
+                code="DROPPED_TARGET_ADJUSTMENTS_ERROR",
+                message=f"failed to read dropped_target_adjustment_count: {exc}",
+                detail={"path": str(metrics_path), "error": type(exc).__name__},
+            )
+        ]
+
+
+def _equity_unified_last(run_dir: Path) -> tuple[pd.Timestamp | None, list[Violation]]:
+    """Return the last equity-curve timestamp, or violations if unreadable."""
+    equity_path = run_dir / "artifacts" / "equity.csv"
+    try:
+        if not equity_path.is_file():
+            return None, [
+                Violation(
+                    code="FILL_PRICE",
+                    message="equity.csv is missing (required for unified_last)",
+                    detail={"path": str(equity_path)},
+                )
+            ]
+        equity = pd.read_csv(equity_path, index_col=0)
+        if equity.empty:
+            return None, [
+                Violation(
+                    code="FILL_PRICE",
+                    message="equity.csv is empty",
+                    detail={"path": str(equity_path)},
+                )
+            ]
+        idx = _normalize_index_to_naive_utc(
+            pd.DatetimeIndex(pd.to_datetime(equity.index))
+        )
+        return pd.Timestamp(idx[-1]), []
+    except Exception as exc:  # noqa: BLE001
+        return None, [
+            Violation(
+                code="FILL_PRICE_ERROR",
+                message=f"failed to read equity.csv: {exc}",
+                detail={"path": str(equity_path), "error": type(exc).__name__},
+            )
+        ]
 
 
 def _check_run_status(run_dir: Path) -> list[Violation]:
@@ -472,6 +608,26 @@ def _check_fill_price(run_dir: Path, policy: ScreeningPolicy) -> list[Violation]
                     detail={"artifacts": str(run_dir / "artifacts")},
                 )
             ]
+        unified_last, equity_violations = _equity_unified_last(run_dir)
+        if equity_violations:
+            return equity_violations
+        assert unified_last is not None
+        latest_symbol_last = max(frame.index[-1] for frame in ohlcv_map.values())
+        if unified_last != latest_symbol_last:
+            return [
+                Violation(
+                    code="FILL_PRICE",
+                    message=(
+                        f"equity curve last timestamp {unified_last.isoformat()} "
+                        f"!= latest symbol last bar {latest_symbol_last.isoformat()}"
+                    ),
+                    detail={
+                        "unified_last": unified_last.isoformat(),
+                        "latest_symbol_last": latest_symbol_last.isoformat(),
+                    },
+                )
+            ]
+
         accepted = set(policy.accepted_fill_reasons)
         with fills_path.open(encoding="utf-8") as handle:
             for line_no, line in enumerate(handle, start=1):
@@ -588,49 +744,122 @@ def _check_fill_price(run_dir: Path, policy: ScreeningPolicy) -> list[Violation]
                             )
                         )
                         continue
-                    last_ts = frame.index[-1]
-                    if ts != last_ts:
-                        violations.append(
-                            Violation(
-                                code="FILL_PRICE",
-                                message=(
-                                    f"end_of_backtest fill timestamp {ts.isoformat()} "
-                                    f"is not the last ohlcv bar {last_ts.isoformat()} "
-                                    f"for {symbol}"
-                                ),
-                                detail={
-                                    "line": line_no,
-                                    "symbol": symbol,
-                                    "timestamp": ts.isoformat(),
-                                    "last_timestamp": last_ts.isoformat(),
-                                    "reason": reason,
-                                },
+                    last_c = frame.index[-1]
+                    if last_c == unified_last:
+                        # Symbol ends with the run: fill must be on last_c at close.
+                        if ts != last_c:
+                            violations.append(
+                                Violation(
+                                    code="FILL_PRICE",
+                                    message=(
+                                        f"end_of_backtest fill timestamp "
+                                        f"{ts.isoformat()} is not the last ohlcv bar "
+                                        f"{last_c.isoformat()} for {symbol}"
+                                    ),
+                                    detail={
+                                        "line": line_no,
+                                        "symbol": symbol,
+                                        "timestamp": ts.isoformat(),
+                                        "last_timestamp": last_c.isoformat(),
+                                        "unified_last": unified_last.isoformat(),
+                                        "reason": reason,
+                                    },
+                                )
                             )
-                        )
+                            continue
+                        close_price = float(frame.at[last_c, "close"])
+                        rel = _rel_error(price, close_price)
+                        if rel > policy.price_rel_tolerance:
+                            violations.append(
+                                Violation(
+                                    code="FILL_PRICE",
+                                    message=(
+                                        f"end_of_backtest fill execution_price {price} "
+                                        f"!= close {close_price} for {symbol} at "
+                                        f"{ts.isoformat()}"
+                                    ),
+                                    detail={
+                                        "line": line_no,
+                                        "symbol": symbol,
+                                        "timestamp": ts.isoformat(),
+                                        "execution_price": price,
+                                        "close": close_price,
+                                        "rel_error": rel,
+                                        "tolerance": policy.price_rel_tolerance,
+                                        "reason": reason,
+                                    },
+                                )
+                            )
                         continue
-                    close_price = float(frame.at[ts, "close"])
-                    rel = _rel_error(price, close_price)
-                    if rel > policy.price_rel_tolerance:
-                        violations.append(
-                            Violation(
-                                code="FILL_PRICE",
-                                message=(
-                                    f"end_of_backtest fill execution_price {price} != "
-                                    f"close {close_price} for {symbol} at "
-                                    f"{ts.isoformat()}"
-                                ),
-                                detail={
-                                    "line": line_no,
-                                    "symbol": symbol,
-                                    "timestamp": ts.isoformat(),
-                                    "execution_price": price,
-                                    "close": close_price,
-                                    "rel_error": rel,
-                                    "tolerance": policy.price_rel_tolerance,
-                                    "reason": reason,
-                                },
+
+                    if last_c < unified_last:
+                        # Early-ending held symbol: engine closes at unified_last
+                        # using the symbol's last available close (last_c).
+                        if ts != unified_last:
+                            violations.append(
+                                Violation(
+                                    code="FILL_PRICE",
+                                    message=(
+                                        f"end_of_backtest early-end fill timestamp "
+                                        f"{ts.isoformat()} must equal unified_last "
+                                        f"{unified_last.isoformat()} for {symbol}"
+                                    ),
+                                    detail={
+                                        "line": line_no,
+                                        "symbol": symbol,
+                                        "timestamp": ts.isoformat(),
+                                        "last_c": last_c.isoformat(),
+                                        "unified_last": unified_last.isoformat(),
+                                        "reason": reason,
+                                    },
+                                )
                             )
+                            continue
+                        close_price = float(frame.at[last_c, "close"])
+                        rel = _rel_error(price, close_price)
+                        if rel > policy.price_rel_tolerance:
+                            violations.append(
+                                Violation(
+                                    code="FILL_PRICE",
+                                    message=(
+                                        f"end_of_backtest early-end fill "
+                                        f"execution_price {price} != last close "
+                                        f"{close_price} for {symbol} at "
+                                        f"{last_c.isoformat()}"
+                                    ),
+                                    detail={
+                                        "line": line_no,
+                                        "symbol": symbol,
+                                        "timestamp": ts.isoformat(),
+                                        "last_c": last_c.isoformat(),
+                                        "unified_last": unified_last.isoformat(),
+                                        "execution_price": price,
+                                        "close": close_price,
+                                        "rel_error": rel,
+                                        "tolerance": policy.price_rel_tolerance,
+                                        "reason": reason,
+                                    },
+                                )
+                            )
+                        continue
+
+                    violations.append(
+                        Violation(
+                            code="FILL_PRICE",
+                            message=(
+                                f"end_of_backtest for {symbol}: last_c "
+                                f"{last_c.isoformat()} is after unified_last "
+                                f"{unified_last.isoformat()}"
+                            ),
+                            detail={
+                                "line": line_no,
+                                "symbol": symbol,
+                                "last_c": last_c.isoformat(),
+                                "unified_last": unified_last.isoformat(),
+                                "reason": reason,
+                            },
                         )
+                    )
                 except Exception as exc:  # noqa: BLE001
                     violations.append(
                         Violation(

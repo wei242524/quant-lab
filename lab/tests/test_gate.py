@@ -33,6 +33,7 @@ def _write_run(
     write_targets: bool = True,
     write_metrics: bool = True,
     write_fills: bool = True,
+    write_equity: bool = True,
     fill_price: float | None = None,
     fill_timestamp: datetime | None = None,
     fill_reason: str | None = "signal",
@@ -40,6 +41,12 @@ def _write_run(
     ohlcv_close: float | None = None,
     include_slippage_key: bool = True,
     omit_fill_reason: bool = False,
+    position_adjustment: str | None = "hold",
+    dropped_target_adjustment_count: int | None = 0,
+    unfilled_plan_rejections: int | None = 0,
+    omit_position_adjustment: bool = False,
+    omit_dropped_target_adjustment_count: bool = False,
+    equity_last: datetime | None = None,
 ) -> Path:
     """Build a minimal run directory that passes the screening gate by default."""
     run_dir = root / "run"
@@ -56,6 +63,8 @@ def _write_run(
         "codes": ["BTC-USDT"],
         "source": "okx",
     }
+    if not omit_position_adjustment and position_adjustment is not None:
+        config["position_adjustment"] = position_adjustment
     if include_slippage_key and slippage is not None:
         config["slippage"] = slippage
     elif include_slippage_key is False:
@@ -107,10 +116,30 @@ def _write_run(
             "benchmark_label": benchmark_ticker,
             "benchmark_ticker": benchmark_ticker,
         }
+        if not omit_dropped_target_adjustment_count:
+            if dropped_target_adjustment_count is not None:
+                metrics["dropped_target_adjustment_count"] = dropped_target_adjustment_count
+            if unfilled_plan_rejections is not None:
+                metrics["unfilled_plan_rejections"] = unfilled_plan_rejections
         if benchmark_kind != "external":
             metrics.pop("benchmark_ticker", None)
             metrics["benchmark_label"] = f"equal-weight basket ({benchmark_ticker})"
         pd.DataFrame([metrics]).to_csv(artifacts / "metrics.csv", index=False)
+
+    if write_equity:
+        eq_idx = pd.DatetimeIndex(list(ohlcv_index), name="timestamp")
+        if equity_last is not None:
+            values = list(eq_idx[:-1]) + [pd.Timestamp(equity_last)]
+            eq_idx = pd.DatetimeIndex(values, name="timestamp")
+        n = len(eq_idx)
+        equity = pd.DataFrame(
+            {
+                "equity": [1_000_000.0 + float(i) for i in range(n)],
+                "benchmark_equity": [1_000_000.0] * n,
+            },
+            index=eq_idx,
+        )
+        equity.to_csv(artifacts / "equity.csv")
 
     if write_fills:
         ts = fill_timestamp or max_open
@@ -134,6 +163,141 @@ def _write_run(
             json.dumps(fill) + "\n",
             encoding="utf-8",
         )
+    return run_dir
+
+
+def _write_two_symbol_early_end_run(
+    root: Path,
+    *,
+    early_fill_price: float = 55.0,
+    early_fill_timestamp: datetime | None = None,
+    early_close_at_last: float = 55.0,
+    early_close_earlier_bar: float = 50.0,
+    b_fill_price: float | None = None,
+    b_fill_reason: str = "signal",
+    b_fill_action: str = "open",
+    equity_last: datetime | None = None,
+) -> Path:
+    """Two symbols: A ends early; B spans to unified_last."""
+    run_dir = root / "run"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    unified = datetime(2022, 12, 31, 0, 0, 0)
+    a_last = datetime(2022, 12, 29, 0, 0, 0)
+    mid = datetime(2022, 12, 30, 0, 0, 0)
+
+    (run_dir / "state.json").write_text(json.dumps({"status": "success"}), encoding="utf-8")
+    (run_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "interval": "1D",
+                "codes": ["AAA-USDT", "BBB-USDT"],
+                "source": "okx",
+                "slippage": 0.0,
+                "position_adjustment": "hold",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    a_idx = pd.DatetimeIndex(
+        [datetime(2022, 12, 28, 0, 0, 0), a_last],
+        name="trade_date",
+    )
+    a_ohlcv = pd.DataFrame(
+        {
+            "open": [48.0, 52.0],
+            "high": [51.0, 56.0],
+            "low": [47.0, 51.0],
+            "close": [early_close_earlier_bar, early_close_at_last],
+            "volume": [1.0, 1.0],
+        },
+        index=a_idx,
+    )
+    a_ohlcv.to_csv(artifacts / "ohlcv_AAA-USDT.csv")
+
+    b_idx = pd.DatetimeIndex(
+        [datetime(2022, 12, 29, 0, 0, 0), mid, unified],
+        name="trade_date",
+    )
+    b_ohlcv = pd.DataFrame(
+        {
+            "open": [98.0, 99.0, 100.0],
+            "high": [101.0, 102.0, 103.0],
+            "low": [97.0, 98.0, 99.0],
+            "close": [98.0, 99.0, 101.0],
+            "volume": [1.0, 1.0, 1.0],
+        },
+        index=b_idx,
+    )
+    b_ohlcv.to_csv(artifacts / "ohlcv_BBB-USDT.csv")
+
+    pos = pd.DataFrame(
+        {"AAA-USDT": [1.0, 1.0, 0.0], "BBB-USDT": [0.0, 1.0, 1.0]},
+        index=b_idx,
+    )
+    pos.index.name = "timestamp"
+    pos.to_csv(artifacts / "positions.csv")
+    pos.to_csv(artifacts / "target_positions.csv")
+
+    pd.DataFrame(
+        [
+            {
+                "total_return": 0.0,
+                "crypto_maker_rate": 0.005,
+                "crypto_taker_rate": 0.005,
+                "benchmark_kind": "external",
+                "benchmark_label": "BTC-USDT",
+                "benchmark_ticker": "BTC-USDT",
+                "dropped_target_adjustment_count": 0,
+                "unfilled_plan_rejections": 0,
+            }
+        ]
+    ).to_csv(artifacts / "metrics.csv", index=False)
+
+    eq_end = equity_last if equity_last is not None else unified
+    eq_idx = pd.DatetimeIndex(
+        [datetime(2022, 12, 29, 0, 0, 0), mid, eq_end],
+        name="timestamp",
+    )
+    pd.DataFrame(
+        {"equity": [1e6, 1e6, 1e6], "benchmark_equity": [1e6, 1e6, 1e6]},
+        index=eq_idx,
+    ).to_csv(artifacts / "equity.csv")
+
+    a_fill_ts = early_fill_timestamp if early_fill_timestamp is not None else unified
+    fills = [
+        {
+            "symbol": "AAA-USDT",
+            "timestamp": pd.Timestamp(a_fill_ts).isoformat(),
+            "bar_idx": 2,
+            "action": "close",
+            "signed_quantity": -1.0,
+            "notional": early_fill_price,
+            "execution_price": early_fill_price,
+            "fee": 0.0,
+            "margin": early_fill_price,
+            "reason": "end_of_backtest",
+            "holding_bars": None,
+        },
+        {
+            "symbol": "BBB-USDT",
+            "timestamp": pd.Timestamp(unified).isoformat(),
+            "bar_idx": 2,
+            "action": b_fill_action,
+            "signed_quantity": 1.0,
+            "notional": 100.0 if b_fill_price is None else b_fill_price,
+            "execution_price": 100.0 if b_fill_price is None else b_fill_price,
+            "fee": 0.0,
+            "margin": 100.0 if b_fill_price is None else b_fill_price,
+            "reason": b_fill_reason,
+            "holding_bars": None,
+        },
+    ]
+    (artifacts / "fills.jsonl").write_text(
+        "\n".join(json.dumps(f) for f in fills) + "\n",
+        encoding="utf-8",
+    )
     return run_dir
 
 
@@ -386,3 +550,105 @@ def test_missing_fill_reason_fails(tmp_path: Path) -> None:
     assert result.passed is False
     assert "FILL_REASON_UNKNOWN" in _codes(result)
     assert any(v.detail.get("reason") is None for v in result.violations)
+
+
+def test_missing_position_adjustment_voids(tmp_path: Path) -> None:
+    run_dir = _write_run(tmp_path, omit_position_adjustment=True)
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "POSITION_ADJUSTMENT" in _codes(result)
+
+
+def test_rebalance_position_adjustment_voids(tmp_path: Path) -> None:
+    run_dir = _write_run(tmp_path, position_adjustment="rebalance")
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "POSITION_ADJUSTMENT" in _codes(result)
+
+
+def test_dropped_target_adjustment_count_one_voids(tmp_path: Path) -> None:
+    run_dir = _write_run(tmp_path, dropped_target_adjustment_count=1)
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "DROPPED_TARGET_ADJUSTMENTS" in _codes(result)
+
+
+def test_dropped_target_adjustment_count_missing_voids(tmp_path: Path) -> None:
+    run_dir = _write_run(tmp_path, omit_dropped_target_adjustment_count=True)
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "DROPPED_TARGET_ADJUSTMENTS" in _codes(result)
+
+
+def test_dropped_target_adjustment_count_zero_passes_check(tmp_path: Path) -> None:
+    run_dir = _write_run(tmp_path, dropped_target_adjustment_count=0)
+    result = check_run(run_dir)
+    assert result.passed is True
+    assert "DROPPED_TARGET_ADJUSTMENTS" not in _codes(result)
+
+
+def test_early_end_eob_at_unified_last_with_last_close_passes(tmp_path: Path) -> None:
+    run_dir = _write_two_symbol_early_end_run(
+        tmp_path,
+        early_fill_price=55.0,
+        early_close_at_last=55.0,
+    )
+    result = check_run(run_dir)
+    assert result.passed is True
+    assert result.violations == []
+
+
+def test_early_end_eob_wrong_price_voids(tmp_path: Path) -> None:
+    # Price matches an earlier bar close (50), not last_c close (55).
+    run_dir = _write_two_symbol_early_end_run(
+        tmp_path,
+        early_fill_price=50.0,
+        early_close_at_last=55.0,
+        early_close_earlier_bar=50.0,
+    )
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "FILL_PRICE" in _codes(result)
+    assert any("early-end" in v.message and "!= last close" in v.message for v in result.violations)
+
+
+def test_early_end_eob_wrong_timestamp_voids(tmp_path: Path) -> None:
+    run_dir = _write_two_symbol_early_end_run(
+        tmp_path,
+        early_fill_price=55.0,
+        early_fill_timestamp=datetime(2022, 12, 29, 0, 0, 0),
+    )
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "FILL_PRICE" in _codes(result)
+    assert any("must equal unified_last" in v.message for v in result.violations)
+
+
+def test_non_early_end_eob_wrong_price_still_voids(tmp_path: Path) -> None:
+    # BBB ends with the run; end_of_backtest must use BBB's last close (101), not open.
+    run_dir = _write_two_symbol_early_end_run(
+        tmp_path,
+        early_fill_price=55.0,
+        b_fill_reason="end_of_backtest",
+        b_fill_action="close",
+        b_fill_price=100.0,
+    )
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "FILL_PRICE" in _codes(result)
+    assert any(
+        v.detail.get("symbol") == "BBB-USDT" and "!= close" in v.message
+        for v in result.violations
+    )
+
+
+def test_equity_last_ne_latest_symbol_last_voids(tmp_path: Path) -> None:
+    run_dir = _write_two_symbol_early_end_run(
+        tmp_path,
+        early_fill_price=55.0,
+        equity_last=datetime(2022, 12, 30, 0, 0, 0),
+    )
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "FILL_PRICE" in _codes(result)
+    assert any("equity curve last timestamp" in v.message for v in result.violations)

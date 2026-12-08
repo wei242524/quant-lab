@@ -20,6 +20,9 @@ class ScreeningPolicy:
     price_rel_tolerance: float = 1e-9
     # Whitelist of fill reasons the gate knows how to validate.
     accepted_fill_reasons: tuple[str, ...] = ("signal", "end_of_backtest")
+    # Must match the engine config key ``position_adjustment`` (hold|rebalance).
+    # Screening requires hold: same-direction resizes are dropped, not rebalanced.
+    position_adjustment: str = "hold"
 
     # Deterministic screening-run defaults (stage 2).
     source: str = "okx"

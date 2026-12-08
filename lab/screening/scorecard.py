@@ -48,9 +48,81 @@ class Scorecard:
     trials_test_total: int
     repo_dirty: bool
     gate: dict[str, Any] = field(default_factory=dict)
+    # Engine metrics (artifacts/metrics.csv); shown even when not a VOID reason.
+    dropped_target_adjustments: int | None = None
+    unfilled_plan_rejections: int | None = None
+    # end_of_backtest fills whose symbol last bar is before equity unified_last.
+    ended_early_closes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _metrics_scalar_int(metrics_row: Any, column: str) -> int | None:
+    """Read an int from a metrics.csv row; missing/invalid -> None."""
+    try:
+        if column not in metrics_row.index:
+            return None
+        value = metrics_row[column]
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return None
+        return int(value)
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _read_adjustment_scorecard_fields(
+    run_dir: Path,
+) -> tuple[int | None, int | None, int | None]:
+    """Return (dropped_target_adjustments, unfilled_plan_rejections, ended_early_closes)."""
+    from lab.screening.gate import _equity_unified_last, _load_ohlcv_map
+
+    dropped: int | None = None
+    unfilled: int | None = None
+    ended_early: int | None = None
+
+    metrics_path = run_dir / "artifacts" / "metrics.csv"
+    try:
+        if metrics_path.is_file():
+            metrics = pd.read_csv(metrics_path)
+            if not metrics.empty:
+                row = metrics.iloc[0]
+                # Engine flat count (base.py ~1216); scorecard name omits _count.
+                dropped = _metrics_scalar_int(row, "dropped_target_adjustment_count")
+                unfilled = _metrics_scalar_int(row, "unfilled_plan_rejections")
+    except (OSError, ValueError, TypeError):
+        dropped = None
+        unfilled = None
+
+    try:
+        unified_last, equity_violations = _equity_unified_last(run_dir)
+        if equity_violations or unified_last is None:
+            return dropped, unfilled, None
+        ohlcv_map = _load_ohlcv_map(run_dir)
+        fills_path = run_dir / "artifacts" / "fills.jsonl"
+        if not fills_path.is_file():
+            return dropped, unfilled, None
+        count = 0
+        with fills_path.open(encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                fill = json.loads(line)
+                if fill.get("reason") != "end_of_backtest":
+                    continue
+                symbol = str(fill.get("symbol", ""))
+                frame = ohlcv_map.get(symbol)
+                if frame is None or frame.empty:
+                    return dropped, unfilled, None
+                last_c = frame.index[-1]
+                if last_c < unified_last:
+                    count += 1
+        ended_early = count
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        ended_early = None
+
+    return dropped, unfilled, ended_early
 
 
 def compute_equity_stats(
@@ -179,6 +251,10 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
     years: float | None = None
     t_stat: float | None = None
 
+    dropped_adj: int | None = None
+    unfilled_rej: int | None = None
+    ended_early: int | None = None
+
     try:
         meta_path = run_dir / "lab_meta.json"
         if not meta_path.is_file():
@@ -204,6 +280,10 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
         idea = resolve_idea(meta.get("idea"))
         repo_dirty = bool(meta.get("repo_dirty", False))
 
+        dropped_adj, unfilled_rej, ended_early = _read_adjustment_scorecard_fields(
+            run_dir
+        )
+
         gate = check_run(run_dir, policy)
         gate_dict = gate.to_dict()
         if not gate.passed:
@@ -223,6 +303,9 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
                 trials_test_total=test_n,
                 repo_dirty=repo_dirty,
                 gate=gate_dict,
+                dropped_target_adjustments=dropped_adj,
+                unfilled_plan_rejections=unfilled_rej,
+                ended_early_closes=ended_early,
             )
 
         config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
@@ -306,6 +389,9 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
                 trials_test_total=test_n,
                 repo_dirty=repo_dirty,
                 gate=gate_dict,
+                dropped_target_adjustments=dropped_adj,
+                unfilled_plan_rejections=unfilled_rej,
+                ended_early_closes=ended_early,
             )
         years = strat_stats["years"]
         t_stat = float(strategy["sharpe"] * np.sqrt(years)) if years > 0 else 0.0
@@ -344,6 +430,9 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
             trials_test_total=test_n,
             repo_dirty=repo_dirty,
             gate=gate_dict,
+            dropped_target_adjustments=dropped_adj,
+            unfilled_plan_rejections=unfilled_rej,
+            ended_early_closes=ended_early,
         )
     except Exception as exc:  # noqa: BLE001 — fail closed
         for_idea, research_n, test_n = _trial_counts(idea)
@@ -362,6 +451,9 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
             trials_test_total=test_n,
             repo_dirty=repo_dirty,
             gate={**gate_dict, "scorecard_error": f"{type(exc).__name__}: {exc}"},
+            dropped_target_adjustments=dropped_adj,
+            unfilled_plan_rejections=unfilled_rej,
+            ended_early_closes=ended_early,
         )
 
 

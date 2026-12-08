@@ -268,3 +268,44 @@ To actually resize held weights, the engine requires
 Plan-only (not fills): `no_data`, `no_bar`, `execution_blocked`, `invalid_price`,
 `zero_size`, `insufficient_capital` (counted); `no_target_weight`, `already_held`
 (not counted) — `base.py:867-873`, `:915-938`.
+
+---
+
+## Gate decisions (2026-12-08)
+
+Strategy definition for screening hold-mode rotation: enter new names with available
+cash at a target of 1/N, never resize while held, exit when dropped from the list.
+`lab/screening/policy.py` sets `position_adjustment="hold"`; `run.py` always writes
+that key into the run `config.json` (engine schema field `position_adjustment`).
+
+The screening gate now enforces three related checks (each failure → VOID; missing
+data → VOID):
+
+1. **Config matches policy.** `config.json` `position_adjustment` must equal
+   `policy.position_adjustment` (default `"hold"`). Missing key or `"rebalance"` → VOID
+   (`POSITION_ADJUSTMENT`).
+
+2. **No dropped same-direction resizes.** `artifacts/metrics.csv`
+   `dropped_target_adjustment_count` must be present and equal `0`. A positive count
+   means hold mode silently dropped a same-direction weight change → VOID
+   (`DROPPED_TARGET_ADJUSTMENTS`). Scorecard also surfaces the flat engine fields
+   `dropped_target_adjustments` (from that count) and `unfilled_plan_rejections`
+   (shown; not a VOID reason by itself).
+
+3. **end_of_backtest vs early-ending symbols.** `unified_last` is the last timestamp
+   of `artifacts/equity.csv`. It must equal the latest last-bar timestamp across the
+   run's OHLCV symbols; otherwise VOID. For each `end_of_backtest` fill of symbol `c`
+   with `last_c` = `c`'s last OHLCV bar:
+   - if `last_c == unified_last`: keep the prior rule (fill timestamp = `last_c`,
+     price ≈ close at `last_c`).
+   - if `last_c < unified_last`: require fill timestamp = `unified_last` and price ≈
+     close at `last_c` (same relative tolerance as other price checks). Scorecard
+     `ended_early_closes` counts these early-end closes.
+   - anything else → VOID (`FILL_PRICE`).
+
+### Known edge (unverified)
+
+A held coin with a gap longer than the trading forward-fill limit (5 bars) may have
+its target go `0 → 1/N` while still held. That might be recorded as a dropped
+target adjustment and VOID the trial (fail closed). Confirm from engine source only
+if it appears in a real screening run.
