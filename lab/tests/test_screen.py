@@ -13,7 +13,7 @@ from lab.screening import draft as draft_mod
 from lab.screening import screen as screen_mod
 from lab.screening.policy import SCREENING, ScreeningPolicy
 from lab.screening.scorecard import Scorecard
-from lab.screening.screen import load_codes, main, screen
+from lab.screening.screen import _format_summary, load_codes, main, screen
 from lab.screening.trial_guard import (
     TrialRefused,
     check_new_trial,
@@ -648,3 +648,29 @@ def test_run_dir_without_lab_meta_is_skipped(
         runs_dir=runs_dir,
     )
     assert run_calls == [1]
+
+
+def test_screen_default_stdout_exactly_two_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    idea = "screen-quiet"
+    run_dir = tmp_path / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    card = _fake_card(run_dir, idea)
+    config_index = 1
+
+    def fake_screen(idea_arg, *, redraft=False, verbose=False):  # noqa: ANN001
+        assert idea_arg == idea
+        assert verbose is False
+        return run_dir, card, config_index
+
+    monkeypatch.setattr(screen_mod, "screen", fake_screen)
+    code = main(["--idea", idea])
+    assert code == 0
+    out_lines = capsys.readouterr().out.splitlines()
+    assert out_lines == [
+        str(run_dir),
+        _format_summary(
+            card, idea, config_index, SCREENING.max_configs_per_idea
+        ),
+    ]

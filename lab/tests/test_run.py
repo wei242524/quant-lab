@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +17,9 @@ from lab.screening.policy import SCREENING, ScreeningPolicy
 from lab.screening.run import build_config, main, run_screening
 from lab.screening.scorecard import compute_equity_stats
 from lab.screening.trial_guard import TrialRefused, config_fingerprint
+
+_KNOWN_STDOUT = "KNOWN_STDOUT_MARKER"
+_KNOWN_STDERR = "KNOWN_STDERR_MARKER"
 
 
 def test_end_date_okx_stamp_close_within_cutoff() -> None:
@@ -547,3 +551,117 @@ def test_policy_screening_defaults() -> None:
     assert SCREENING.initial_cash == 1_000_000
     assert SCREENING.min_round_trips == 10
     assert SCREENING.max_configs_per_idea == 3
+
+
+def _patch_printing_backtest(
+    monkeypatch: pytest.MonkeyPatch,
+    runs_root: Path,
+    *,
+    raise_after: bool = False,
+) -> None:
+    monkeypatch.setattr("lab.screening.run.get_runs_dir", lambda: runs_root)
+    monkeypatch.setattr("lab.screening.trials.get_runs_dir", lambda: runs_root)
+
+    def fake_run_backtest(run_dir: str, *, roots) -> str:  # noqa: ANN001
+        print(_KNOWN_STDOUT)
+        print(_KNOWN_STDERR, file=sys.stderr)
+        if raise_after:
+            raise RuntimeError("engine exploded after print")
+        _write_passing_artifacts(Path(run_dir))
+        return json.dumps({"status": "ok"})
+
+    monkeypatch.setattr("lab.screening.run.run_backtest", fake_run_backtest)
+    monkeypatch.setattr(
+        "lab.screening.run.FileRoots.from_config",
+        classmethod(lambda cls, config: object()),
+    )
+    monkeypatch.setattr(
+        "lab.screening.run.get_env_config",
+        lambda: type("C", (), {"api": object()})(),
+    )
+
+
+def test_runner_output_captured_not_echoed_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    strategy = tmp_path / "s.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    _patch_printing_backtest(monkeypatch, runs_root)
+
+    run_dir, _, _ = run_screening(strategy, ["BTC-USDT"], idea="demo")
+    captured = capsys.readouterr()
+    assert _KNOWN_STDOUT not in captured.out
+    assert _KNOWN_STDOUT not in captured.err
+    assert _KNOWN_STDERR not in captured.out
+    assert _KNOWN_STDERR not in captured.err
+    log_text = (run_dir / "runner_output.log").read_text(encoding="utf-8")
+    assert _KNOWN_STDOUT in log_text
+    assert _KNOWN_STDERR in log_text
+
+
+def test_runner_output_echoed_when_verbose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    strategy = tmp_path / "s.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    _patch_printing_backtest(monkeypatch, runs_root)
+
+    run_dir, _, _ = run_screening(
+        strategy, ["BTC-USDT"], idea="demo", echo=True
+    )
+    captured = capsys.readouterr()
+    assert _KNOWN_STDOUT in captured.out
+    assert _KNOWN_STDERR in captured.err
+    log_text = (run_dir / "runner_output.log").read_text(encoding="utf-8")
+    assert _KNOWN_STDOUT in log_text
+    assert _KNOWN_STDERR in log_text
+
+    capsys.readouterr()  # clear
+    code = main(
+        [
+            "--idea",
+            "demo2",
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+            "--verbose",
+        ]
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert _KNOWN_STDOUT in captured.out
+    assert _KNOWN_STDERR in captured.err
+
+
+def test_runner_output_log_written_when_backtest_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    strategy = tmp_path / "s.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    _patch_printing_backtest(monkeypatch, runs_root, raise_after=True)
+
+    code = main(
+        [
+            "--idea",
+            "demo",
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert _KNOWN_STDOUT not in captured.out
+    assert _KNOWN_STDERR not in captured.err
+    created = list(runs_root.iterdir())
+    assert len(created) == 1
+    log_path = created[0] / "runner_output.log"
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert _KNOWN_STDOUT in log_text
+    assert _KNOWN_STDERR in log_text

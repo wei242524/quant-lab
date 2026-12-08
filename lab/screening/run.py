@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import subprocess
 import sys
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from src.config.accessor import get_env_config
 from src.config.paths import get_runs_dir
@@ -110,6 +112,52 @@ def _git_snapshot(repo: Path) -> tuple[str | None, bool]:
     return commit, dirty
 
 
+class _TeeTextIO(io.TextIOBase):
+    """Write the same text to a primary stream and a capture buffer."""
+
+    def __init__(self, primary: TextIO, buffer: io.StringIO) -> None:
+        super().__init__()
+        self._primary = primary
+        self._buffer = buffer
+
+    def write(self, s: str) -> int:  # type: ignore[override]
+        self._primary.write(s)
+        self._buffer.write(s)
+        return len(s)
+
+    def flush(self) -> None:
+        self._primary.flush()
+        self._buffer.flush()
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return getattr(self._primary, "encoding", "utf-8") or "utf-8"
+
+
+def _run_backtest_capturing(
+    run_dir: Path,
+    *,
+    roots: Any,
+    echo: bool,
+) -> str:
+    """Call ``run_backtest``, always writing combined stdout/stderr to a log.
+
+    Upstream ``Runner`` re-prints subprocess output in-process via Rich
+    ``Console(stderr=True)`` (looks up ``sys.stderr`` at write time), so
+    ``redirect_stdout`` / ``redirect_stderr`` capture it.
+    """
+    log_buf = io.StringIO()
+    out_target: TextIO = _TeeTextIO(sys.stdout, log_buf) if echo else log_buf
+    err_target: TextIO = _TeeTextIO(sys.stderr, log_buf) if echo else log_buf
+    try:
+        with redirect_stdout(out_target), redirect_stderr(err_target):
+            return run_backtest(str(run_dir), roots=roots)
+    finally:
+        (run_dir / "runner_output.log").write_text(
+            log_buf.getvalue(), encoding="utf-8"
+        )
+
+
 def run_screening(
     strategy_path: Path,
     codes: list[str],
@@ -117,8 +165,12 @@ def run_screening(
     policy: ScreeningPolicy = SCREENING,
     *,
     runs_dir: Path | None = None,
+    echo: bool = False,
 ) -> tuple[Path, Scorecard, int]:
     """Create a normal run dir, execute the backtest, gate and score it.
+
+    ``echo`` also mirrors ``run_backtest`` stdout/stderr to the terminal; the
+    combined stream is always saved as ``<run_dir>/runner_output.log``.
 
     Returns:
         ``(run_dir, scorecard, config_index)`` where ``config_index`` is the
@@ -186,7 +238,7 @@ def run_screening(
         )
 
         roots = FileRoots.from_config(get_env_config().api)
-        run_backtest(str(run_dir), roots=roots)
+        _run_backtest_capturing(run_dir, roots=roots, echo=echo)
 
         gate = check_run(run_dir, policy)
         (run_dir / "lab_gate.json").write_text(
@@ -217,6 +269,11 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Instrument codes, e.g. BTC-USDT",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Also echo backtest runner stdout/stderr to the terminal",
+    )
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -229,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             args.strategy,
             args.codes,
             idea=args.idea,
+            echo=args.verbose,
         )
     except (ValueError, TrialRefused) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

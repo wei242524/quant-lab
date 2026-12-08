@@ -92,6 +92,7 @@ def screen(
     idea: str,
     *,
     redraft: bool = False,
+    verbose: bool = False,
     chat_factory: Any | None = None,
     run_fn: RunFn = run_screening,
     runs_dir: Path | None = None,
@@ -132,6 +133,7 @@ def screen(
         idea=idea,
         policy=policy,
         runs_dir=root,
+        echo=verbose,
     )
     return run_dir, card, config_index
 
@@ -160,6 +162,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Force a new LLM draft even when idea.md is unchanged",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Echo runner output and print the scorecard JSON",
+    )
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -168,7 +175,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         validate_idea(args.idea)
-        run_dir, card, config_index = screen(args.idea, redraft=args.redraft)
+        run_dir, card, config_index = screen(
+            args.idea, redraft=args.redraft, verbose=args.verbose
+        )
     except (ValueError, TrialRefused) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
@@ -189,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
             SCREENING.max_configs_per_idea,
         )
     )
-    print(json.dumps(card.to_dict(), indent=2, ensure_ascii=False))
+    if args.verbose:
+        print(json.dumps(card.to_dict(), indent=2, ensure_ascii=False))
     return verdict_exit_code(card.verdict)
 
 
