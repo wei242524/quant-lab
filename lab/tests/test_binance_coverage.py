@@ -377,3 +377,67 @@ def test_real_symbol_map_passes_check_map() -> None:
         ]
     )
     assert code == 0
+
+
+def test_out_of_window_month_never_downloaded(tmp_path: Path) -> None:
+    """2025-01 (microseconds era) is listed but must not be downloaded or VOID the run."""
+    key_in = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2022-12.zip"
+    key_out = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2025-01.zip"
+    z_in = _zip_with_days(
+        tmp_path / "BTCUSDT-1d-2022-12.zip",
+        [(2022, 12, d) for d in range(1, 32)],
+    )
+
+    downloaded: list[str] = []
+
+    def fetch(url: str) -> bytes:
+        # Listing only (no zip/checksum fetch expected for 2025).
+        return _s3_xml([key_in, key_out]).encode()
+
+    listed = bc.list_monthly_zip_keys("BTCUSDT", fetch_bytes=fetch)
+    assert key_in in listed
+    assert key_out not in listed
+    assert all(k.endswith("2022-12.zip") or "2022-12" in k for k in listed)
+
+    def list_keys(pair: str) -> list[str]:
+        if pair == "BTCUSDT":
+            return listed
+        return []
+
+    def download(key: str, cache_dir: Path) -> Path:
+        downloaded.append(key)
+        assert "2025" not in key
+        # Would VOID if parsed: microsecond open time for 2025-01-01.
+        if "2025" in key:
+            bad = tmp_path / "bad.zip"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("k.csv", "1735689600000000,1,1,1,1,1,0\n")
+            bad.write_bytes(buf.getvalue())
+            return bad
+        return z_in
+
+    rows = [
+        bc.SymbolMapRow(1, "BTC", "Bitcoin", "BTC", "", "", "mapped", ""),
+    ]
+    dates, pairs = bc.collect_coin_dates(
+        rows,
+        cache_dir=tmp_path / "cache",
+        list_keys=list_keys,
+        download_zip=download,
+    )
+    assert "BTCUSDT" in pairs
+    assert dates
+    assert not any("2025" in k for k in downloaded)
+
+
+def test_in_window_microsecond_timestamps_still_void(tmp_path: Path) -> None:
+    path = tmp_path / "BTCUSDT-1d-2022-12.zip"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        # 2022-12-01 00:00:00 UTC expressed in microseconds (wrong unit for window).
+        us = _ms(2022, 12, 1) * 1000
+        zf.writestr("k.csv", f"{us},1,1,1,1,1,0\n")
+    path.write_bytes(buf.getvalue())
+    with pytest.raises(bc.CoverageVoid, match="milliseconds"):
+        bc.dates_from_monthly_zip(path)

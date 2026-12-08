@@ -44,6 +44,10 @@ _DEFAULT_CACHE = Path.home() / ".cache" / "quant-lab" / "binance"
 _S3_LIST_BASE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 _DATA_BASE = "https://data.binance.vision"
 _LIST_PREFIX_TMPL = "data/spot/monthly/klines/{pair}/1d/"
+# Binance Vision monthly kline name: {PAIR}-1d-YYYY-MM.zip
+_MONTH_IN_KEY_RE = re.compile(r"-1d-(\d{4})-(\d{2})\.zip$")
+_WINDOW_MONTH_START = WINDOW_START[:7]  # YYYY-MM
+_WINDOW_MONTH_END = WINDOW_END[:7]
 
 _STABLECOIN_NOTE_MARKERS = ("stablecoin",)
 _MS_MIN = 10**12  # open times in this window are ~1.5e12 ms; reject us/s
@@ -335,12 +339,36 @@ def parse_s3_list_xml(xml_text: str) -> tuple[list[str], bool, str | None]:
     return keys, is_truncated, next_marker
 
 
+def month_from_zip_key(key: str) -> str | None:
+    """Return YYYY-MM from a Binance Vision monthly kline key, or None."""
+    match = _MONTH_IN_KEY_RE.search(Path(key).name)
+    if not match:
+        return None
+    return f"{match.group(1)}-{match.group(2)}"
+
+
+def filter_keys_to_window(keys: Iterable[str]) -> list[str]:
+    """Keep only monthly zips whose YYYY-MM falls in the evaluation window."""
+    kept: list[str] = []
+    for key in keys:
+        month = month_from_zip_key(key)
+        if month is None:
+            continue
+        if _WINDOW_MONTH_START <= month <= _WINDOW_MONTH_END:
+            kept.append(key)
+    return sorted(set(kept))
+
+
 def list_monthly_zip_keys(
     pair: str,
     *,
     fetch_bytes: FetchBytes = default_fetch_bytes,
 ) -> list[str]:
-    """List monthly 1d kline .zip object keys for a spot pair (empty = no data)."""
+    """List monthly 1d kline .zip keys for a spot pair (empty = no data).
+
+    Only months inside the evaluation window (``WINDOW_START`` .. ``WINDOW_END``)
+    are returned; later archive months (e.g. 2025 microsecond era) are ignored.
+    """
     prefix = _LIST_PREFIX_TMPL.format(pair=pair)
     marker: str | None = None
     all_keys: list[str] = []
@@ -359,7 +387,7 @@ def list_monthly_zip_keys(
         if not next_marker:
             raise CoverageVoid(f"S3 listing truncated without marker for {pair}")
         marker = next_marker
-    return sorted(set(all_keys))
+    return filter_keys_to_window(all_keys)
 
 
 def _parse_checksum_file(text: str, zip_name: str) -> str:
