@@ -74,13 +74,25 @@ def test_resolve_idea_values() -> None:
 
 
 def test_policy_kind_defaults() -> None:
-    assert SCREENING.test_ideas == ("ma-cross", "unlabeled")
+    assert SCREENING.test_ideas == (
+        "ma-cross",
+        "unlabeled",
+        "pipeline-rotation",
+        "pipeline-rotation-ada",
+    )
     assert SCREENING.legacy_ideas_without_kind == ("ma-cross", "unlabeled")
-    assert ScreeningPolicy().test_ideas == ("ma-cross", "unlabeled")
+    assert ScreeningPolicy().test_ideas == (
+        "ma-cross",
+        "unlabeled",
+        "pipeline-rotation",
+        "pipeline-rotation-ada",
+    )
     assert ScreeningPolicy().legacy_ideas_without_kind == ("ma-cross", "unlabeled")
     assert idea_kind("my-alpha", SCREENING) == "research"
     assert idea_kind("ma-cross", SCREENING) == "test"
     assert idea_kind("unlabeled", SCREENING) == "test"
+    assert idea_kind("pipeline-rotation", SCREENING) == "test"
+    assert idea_kind("pipeline-rotation-ada", SCREENING) == "test"
 
 
 def _plant(

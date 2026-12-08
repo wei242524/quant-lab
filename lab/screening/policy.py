@@ -37,7 +37,12 @@ class ScreeningPolicy:
     # Max distinct (strategy, codes) fingerprints allowed per idea.
     max_configs_per_idea: int = 3
     # Ideas classified as pipeline tests (grow only by commit).
-    test_ideas: tuple[str, ...] = ("ma-cross", "unlabeled")
+    test_ideas: tuple[str, ...] = (
+        "ma-cross",
+        "unlabeled",
+        "pipeline-rotation",
+        "pipeline-rotation-ada",
+    )
     # Ideas allowed to lack lab_meta "kind" (fixed forever; pre-kind records).
     legacy_ideas_without_kind: tuple[str, ...] = ("ma-cross", "unlabeled")
     # PASS iff gate passes AND strategy Sharpe > benchmark Sharpe

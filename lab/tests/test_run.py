@@ -556,6 +556,12 @@ def test_policy_screening_defaults() -> None:
     assert SCREENING.min_round_trips == 10
     assert SCREENING.max_configs_per_idea == 3
     assert SCREENING.position_adjustment == "hold"
+    assert SCREENING.test_ideas == (
+        "ma-cross",
+        "unlabeled",
+        "pipeline-rotation",
+        "pipeline-rotation-ada",
+    )
 
 
 def _patch_printing_backtest(
