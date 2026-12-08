@@ -31,6 +31,8 @@ class ScreeningPolicy:
     default_evaluation_start_date: str = "2018-01-01"
     initial_cash: float = 1_000_000
     min_round_trips: int = 10
+    # Max distinct (strategy, codes) fingerprints allowed per idea.
+    max_configs_per_idea: int = 3
     # PASS iff gate passes AND strategy Sharpe > benchmark Sharpe
     # AND round_trips >= min_round_trips; else REJECT (or VOID on gate/errors).
 

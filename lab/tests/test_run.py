@@ -312,3 +312,4 @@ def test_policy_screening_defaults() -> None:
     assert SCREENING.default_evaluation_start_date == "2018-01-01"
     assert SCREENING.initial_cash == 1_000_000
     assert SCREENING.min_round_trips == 10
+    assert SCREENING.max_configs_per_idea == 3
