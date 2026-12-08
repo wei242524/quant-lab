@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,11 @@ from lab.screening import draft as draft_mod
 from lab.screening import screen as screen_mod
 from lab.screening.policy import SCREENING, ScreeningPolicy
 from lab.screening.scorecard import Scorecard
-from lab.screening.screen import (
+from lab.screening.screen import load_codes, main, screen
+from lab.screening.trial_guard import (
+    TrialRefused,
+    check_new_trial,
     config_fingerprint,
-    load_codes,
-    main,
-    screen,
 )
 
 _GOOD_STRATEGY = '''\
@@ -63,8 +64,6 @@ def _wrap(code: str) -> str:
 
 
 def _sha(text: str) -> str:
-    import hashlib
-
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -143,6 +142,24 @@ def _fake_card(run_dir: Path, idea: str, verdict: str = "PASS") -> Scorecard:
     )
 
 
+def _guarded_fake_run(
+    runs_dir: Path,
+    idea: str,
+    *,
+    policy: ScreeningPolicy = SCREENING,
+):
+    """Fake run_fn that still enforces check_new_trial (choke-point stand-in)."""
+
+    def fake_run(strategy_path, codes, **kwargs):  # noqa: ANN001, ANN003
+        sha = hashlib.sha256(Path(strategy_path).read_bytes()).hexdigest()
+        idx = check_new_trial(idea, sha, list(codes), runs_dir, policy)
+        run_dir = runs_dir / f"r{len(list(runs_dir.iterdir()))}"
+        run_dir.mkdir(exist_ok=True)
+        return run_dir, _fake_card(run_dir, idea), idx
+
+    return fake_run
+
+
 def test_load_codes_sorted_unique(tmp_path: Path) -> None:
     path = tmp_path / "codes.txt"
     path.write_text("# comment\n\nETH-USDT\nBTC-USDT\n", encoding="utf-8")
@@ -175,9 +192,11 @@ def test_no_signal_engine_drafts_then_runs(
 
     def fake_run(strategy_path, codes, **kwargs):  # noqa: ANN001, ANN003
         run_calls.append((Path(strategy_path), list(codes), kwargs))
+        sha = hashlib.sha256(Path(strategy_path).read_bytes()).hexdigest()
+        idx = check_new_trial(idea, sha, list(codes), runs_dir, SCREENING)
         run_dir = runs_dir / "r1"
         run_dir.mkdir()
-        return run_dir, _fake_card(run_dir, idea)
+        return run_dir, _fake_card(run_dir, idea), idx
 
     run_dir, card, idx = screen(
         idea,
@@ -189,8 +208,8 @@ def test_no_signal_engine_drafts_then_runs(
     assert len(run_calls) == 1
     assert run_calls[0][0].name == "signal_engine.py"
     assert run_calls[0][1] == ["BTC-USDT"]
-    assert run_calls[0][2]["start_date"] is None
-    assert run_calls[0][2]["evaluation_start_date"] is None
+    assert "start_date" not in run_calls[0][2]
+    assert "evaluation_start_date" not in run_calls[0][2]
     assert card.verdict == "PASS"
     assert idx == 1
     assert run_dir.name == "r1"
@@ -215,9 +234,11 @@ def test_idea_unchanged_skips_llm(
 
     def fake_run(strategy_path, codes, **kwargs):  # noqa: ANN001, ANN003
         run_calls.append(1)
+        sha = hashlib.sha256(Path(strategy_path).read_bytes()).hexdigest()
+        idx = check_new_trial(idea, sha, list(codes), runs_dir, SCREENING)
         run_dir = runs_dir / "r1"
         run_dir.mkdir()
-        return run_dir, _fake_card(run_dir, idea)
+        return run_dir, _fake_card(run_dir, idea), idx
 
     def boom_factory():
         raise AssertionError("LLM must not be called")
@@ -242,15 +263,10 @@ def test_idea_changed_redrafts(
     runs_dir.mkdir()
     calls: list[int] = []
 
-    def fake_run(strategy_path, codes, **kwargs):  # noqa: ANN001, ANN003
-        run_dir = runs_dir / "r1"
-        run_dir.mkdir()
-        return run_dir, _fake_card(run_dir, idea)
-
     screen(
         idea,
         chat_factory=lambda: _FakeLLM([_wrap(_GOOD_STRATEGY)], calls),
-        run_fn=fake_run,
+        run_fn=_guarded_fake_run(runs_dir, idea),
         runs_dir=runs_dir,
     )
     assert calls == [1]
@@ -273,16 +289,11 @@ def test_redraft_flag_forces_draft(
     runs_dir.mkdir()
     calls: list[int] = []
 
-    def fake_run(strategy_path, codes, **kwargs):  # noqa: ANN001, ANN003
-        run_dir = runs_dir / "r1"
-        run_dir.mkdir()
-        return run_dir, _fake_card(run_dir, idea)
-
     screen(
         idea,
         redraft=True,
         chat_factory=lambda: _FakeLLM([_wrap(_GOOD_STRATEGY)], calls),
-        run_fn=fake_run,
+        run_fn=_guarded_fake_run(runs_dir, idea),
         runs_dir=runs_dir,
     )
     assert calls == [1]
@@ -321,7 +332,7 @@ def test_cap_blocks_new_config_without_llm(
     def boom_factory():
         raise AssertionError("LLM must not be called")
 
-    with pytest.raises(ValueError, match="config cap"):
+    with pytest.raises(TrialRefused, match="config cap"):
         screen(
             idea,
             chat_factory=boom_factory,
@@ -352,7 +363,6 @@ def test_cap_allows_rerun_same_fingerprint(
     )
     runs_dir = tmp_path / "runs"
     fp = config_fingerprint(strategy_sha, codes)
-    # Three planted runs that collapse to three distinct fingerprints; one matches ours.
     _plant_run(
         runs_dir,
         idea=idea,
@@ -382,15 +392,10 @@ def test_cap_allows_rerun_same_fingerprint(
     def boom_factory():
         raise AssertionError("LLM must not be called")
 
-    def fake_run(strategy_path, codes_arg, **kwargs):  # noqa: ANN001, ANN003
-        run_dir = runs_dir / "rerun"
-        run_dir.mkdir()
-        return run_dir, _fake_card(run_dir, idea)
-
     _, _, idx = screen(
         idea,
         chat_factory=boom_factory,
-        run_fn=fake_run,
+        run_fn=_guarded_fake_run(runs_dir, idea),
         runs_dir=runs_dir,
     )
     assert idx == 1
@@ -399,35 +404,9 @@ def test_cap_allows_rerun_same_fingerprint(
 def test_different_codes_count_as_new_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    idea = "screen-g"
     idea_text = "stable\n"
     strategy = _GOOD_STRATEGY
     strategy_sha = _sha(strategy)
-    _prepare_idea(
-        tmp_path,
-        monkeypatch,
-        idea,
-        idea_text=idea_text,
-        codes=["ETH-USDT"],
-        strategy=strategy,
-        draft_log_success_sha=_sha(idea_text),
-    )
-    runs_dir = tmp_path / "runs"
-    for i in range(3):
-        _plant_run(
-            runs_dir,
-            idea=idea,
-            strategy_sha=strategy_sha,
-            codes=["BTC-USDT"],
-            run_id=f"btc{i}",
-            created_at=f"2020-01-0{i + 1}T00:00:00Z",
-        )
-    # Three runs share one fingerprint (same strategy+BTC). Cap counts unique fps.
-    # Only 1 unique fingerprint exists; ETH codes make a second — should run.
-    # Re-read test 7: "Same strategy, different codes.txt -> counted as a new config."
-    # So fingerprint differs. With only 1 unique existing, we're under cap.
-    # Strengthen: plant 3 unique fps, then ETH is 4th and should refuse without draft.
-    runs_dir2 = tmp_path / "runs2"
     _prepare_idea(
         tmp_path,
         monkeypatch,
@@ -437,6 +416,7 @@ def test_different_codes_count_as_new_config(
         strategy=strategy,
         draft_log_success_sha=_sha(idea_text),
     )
+    runs_dir2 = tmp_path / "runs2"
     for i in range(3):
         _plant_run(
             runs_dir2,
@@ -450,15 +430,14 @@ def test_different_codes_count_as_new_config(
     def boom_factory():
         raise AssertionError("LLM must not be called")
 
-    with pytest.raises(ValueError, match="config cap"):
+    with pytest.raises(TrialRefused, match="config cap"):
         screen(
             "screen-g2",
             chat_factory=boom_factory,
-            run_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError()),
+            run_fn=_guarded_fake_run(runs_dir2, "screen-g2"),
             runs_dir=runs_dir2,
         )
 
-    # Positive: different codes produce a different fingerprint string.
     fp_btc = config_fingerprint(strategy_sha, ["BTC-USDT"])
     fp_eth = config_fingerprint(strategy_sha, ["ETH-USDT"])
     assert fp_btc != fp_eth
@@ -496,7 +475,7 @@ def test_cli_codes_errors_exit_2(
     idea_dir.mkdir(parents=True)
     idea_dir.joinpath("idea.md").write_text("x\n", encoding="utf-8")
     monkeypatch.setattr(screen_mod, "_REPO_ROOT", tmp_path)
-    assert main(["--idea", idea]) == 2  # missing codes.txt
+    assert main(["--idea", idea]) == 2
 
     idea_dir.joinpath("codes.txt").write_text("\n# none\n", encoding="utf-8")
     assert main(["--idea", idea]) == 2
@@ -540,7 +519,7 @@ def _assert_fail_closed_before_llm_and_run(
         run_called = True
         raise AssertionError("run_fn must not be called")
 
-    with pytest.raises(ValueError, match=path_fragment) as excinfo:
+    with pytest.raises(TrialRefused, match=path_fragment) as excinfo:
         screen(
             idea,
             chat_factory=boom_factory,
@@ -652,9 +631,11 @@ def test_run_dir_without_lab_meta_is_skipped(
 
     def fake_run(strategy_path, codes, **kwargs):  # noqa: ANN001, ANN003
         run_calls.append(1)
+        sha = hashlib.sha256(Path(strategy_path).read_bytes()).hexdigest()
+        idx = check_new_trial(idea, sha, list(codes), runs_dir, SCREENING)
         run_dir = runs_dir / "ok"
         run_dir.mkdir()
-        return run_dir, _fake_card(run_dir, idea)
+        return run_dir, _fake_card(run_dir, idea), idx
 
     screen(
         idea,

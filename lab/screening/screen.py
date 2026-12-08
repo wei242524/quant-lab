@@ -15,10 +15,14 @@ from lab.screening.draft import draft_strategy
 from lab.screening.policy import SCREENING, ScreeningPolicy
 from lab.screening.run import TrialFailed, run_screening, validate_idea
 from lab.screening.scorecard import Scorecard, verdict_exit_code
+from lab.screening.trial_guard import (
+    TrialRefused,
+    collect_idea_fingerprints,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-RunFn = Callable[..., tuple[Path, Scorecard]]
+RunFn = Callable[..., tuple[Path, Scorecard, int]]
 
 
 def _idea_dir(idea: str) -> Path:
@@ -27,10 +31,6 @@ def _idea_dir(idea: str) -> Path:
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def load_codes(path: Path) -> list[str]:
@@ -50,77 +50,6 @@ def load_codes(path: Path) -> list[str]:
     if not codes:
         raise ValueError(f"codes.txt is empty: {path}")
     return sorted(codes)
-
-
-def config_fingerprint(strategy_sha256: str, codes: list[str]) -> str:
-    """Hash strategy content id plus the sorted code list."""
-    body = f"{strategy_sha256}\n" + "\n".join(sorted(codes))
-    return _sha256_text(body)
-
-
-def _fingerprint_from_meta(meta: dict[str, Any], *, run_dir: Path) -> str:
-    """Build a fingerprint from lab_meta fields, or raise with the run dir path."""
-    strategy_sha = meta.get("strategy_sha256")
-    codes = meta.get("codes")
-    if not isinstance(strategy_sha, str) or not strategy_sha:
-        raise ValueError(
-            f"lab_meta.json missing or invalid strategy_sha256 in run dir: {run_dir}"
-        )
-    if not isinstance(codes, list) or not codes:
-        raise ValueError(
-            f"lab_meta.json missing or invalid codes in run dir: {run_dir}"
-        )
-    if any(not isinstance(c, str) or not c for c in codes):
-        raise ValueError(
-            f"lab_meta.json missing or invalid codes in run dir: {run_dir}"
-        )
-    return config_fingerprint(strategy_sha, list(codes))
-
-
-def collect_idea_fingerprints(
-    idea: str,
-    runs_dir: Path,
-) -> list[str]:
-    """Return unique fingerprints for an idea in first-seen order (all run dirs).
-
-    Fail closed: unreadable or non-object lab_meta.json raises. Matching-idea
-    metas with missing/invalid strategy_sha256 or codes also raise. Run dirs
-    without lab_meta.json are skipped (not lab trials).
-    """
-    if not runs_dir.is_dir():
-        return []
-    rows: list[tuple[str, str, str]] = []
-    for path in runs_dir.iterdir():
-        if not path.is_dir():
-            continue
-        meta_path = path / "lab_meta.json"
-        if not meta_path.is_file():
-            continue
-        try:
-            raw = meta_path.read_text(encoding="utf-8")
-            meta = json.loads(raw)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(
-                f"unreadable or invalid lab_meta.json in run dir: {path}"
-            ) from exc
-        if not isinstance(meta, dict):
-            raise ValueError(
-                f"lab_meta.json is not a JSON object in run dir: {path}"
-            )
-        if str(meta.get("idea") or "").strip() != idea:
-            continue
-        fp = _fingerprint_from_meta(meta, run_dir=path)
-        created = str(meta.get("created_at_utc") or "")
-        rows.append((created, path.name, fp))
-    rows.sort(key=lambda r: (r[0], r[1]))
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for _, _, fp in rows:
-        if fp in seen:
-            continue
-        seen.add(fp)
-        ordered.append(fp)
-    return ordered
 
 
 def last_successful_idea_md_sha256(draft_log: Path) -> str | None:
@@ -177,15 +106,15 @@ def screen(
 
     codes = load_codes(idea_dir / "codes.txt")
     root = Path(runs_dir) if runs_dir is not None else get_runs_dir()
+    # Fail-closed inventory + early cap check before any LLM call (cost).
     existing_ordered = collect_idea_fingerprints(idea, root)
-    existing = set(existing_ordered)
     max_configs = policy.max_configs_per_idea
 
     drafting = _needs_draft(idea_dir, redraft=redraft)
-    if drafting and len(existing) >= max_configs:
-        raise ValueError(
+    if drafting and len(existing_ordered) >= max_configs:
+        raise TrialRefused(
             f"config cap reached for idea {idea!r}: "
-            f"{len(existing)}/{max_configs} distinct configs already exist"
+            f"{len(existing_ordered)}/{max_configs} distinct configs already exist"
         )
 
     if drafting:
@@ -195,27 +124,15 @@ def screen(
     if not strategy_path.is_file():
         raise ValueError(f"signal_engine.py missing after draft: {strategy_path}")
 
-    strategy_sha = _sha256_bytes(strategy_path.read_bytes())
-    fingerprint = config_fingerprint(strategy_sha, codes)
-    if fingerprint not in existing and len(existing) >= max_configs:
-        raise ValueError(
-            f"config cap reached for idea {idea!r}: "
-            f"{len(existing)}/{max_configs} distinct configs already exist"
-        )
-
-    run_dir, card = run_fn(
+    # Cap / record checks for the concrete strategy are enforced inside run_fn
+    # (run_screening -> check_new_trial), the single choke point for new trials.
+    run_dir, card, config_index = run_fn(
         strategy_path,
         codes,
         idea=idea,
-        start_date=None,
-        evaluation_start_date=None,
         policy=policy,
+        runs_dir=root,
     )
-
-    ordered = list(existing_ordered)
-    if fingerprint not in ordered:
-        ordered.append(fingerprint)
-    config_index = ordered.index(fingerprint) + 1
     return run_dir, card, config_index
 
 
@@ -252,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_idea(args.idea)
         run_dir, card, config_index = screen(args.idea, redraft=args.redraft)
-    except ValueError as exc:
+    except (ValueError, TrialRefused) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
     except TrialFailed as exc:

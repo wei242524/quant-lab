@@ -23,6 +23,7 @@ from lab.screening.codecheck import check_strategy_source
 from lab.screening.gate import check_run
 from lab.screening.policy import SCREENING, ScreeningPolicy
 from lab.screening.scorecard import Scorecard, score_run, verdict_exit_code
+from lab.screening.trial_guard import TrialRefused, check_new_trial
 
 _IDEA_RE = re.compile(r"^[a-z0-9-]+$")
 
@@ -39,14 +40,12 @@ class TrialFailed(Exception):
 def build_config(
     policy: ScreeningPolicy,
     codes: list[str],
-    start_date: str | None = None,
-    evaluation_start_date: str | None = None,
 ) -> dict[str, Any]:
-    """Build a screening-zone backtest config. ``end_date`` always comes from policy."""
+    """Build a screening-zone backtest config. Dates always come from policy."""
     if not codes:
         raise ValueError("codes must be a non-empty list")
-    start = start_date or policy.default_start_date
-    evaluation_start = evaluation_start_date or policy.default_evaluation_start_date
+    start = policy.default_start_date
+    evaluation_start = policy.default_evaluation_start_date
     if evaluation_start < start:
         raise ValueError(
             f"evaluation_start_date {evaluation_start!r} must be >= start_date {start!r}"
@@ -115,11 +114,16 @@ def run_screening(
     strategy_path: Path,
     codes: list[str],
     idea: str,
-    start_date: str | None = None,
-    evaluation_start_date: str | None = None,
     policy: ScreeningPolicy = SCREENING,
-) -> tuple[Path, Scorecard]:
-    """Create a normal run dir, execute the backtest, gate and score it."""
+    *,
+    runs_dir: Path | None = None,
+) -> tuple[Path, Scorecard, int]:
+    """Create a normal run dir, execute the backtest, gate and score it.
+
+    Returns:
+        ``(run_dir, scorecard, config_index)`` where ``config_index`` is the
+        1-based fingerprint index for this idea (k of max).
+    """
     idea = validate_idea(idea)
     strategy_path = Path(strategy_path).expanduser().resolve()
     if not strategy_path.is_file():
@@ -134,26 +138,30 @@ def run_screening(
             "strategy codecheck failed:\n" + "\n".join(violations)
         )
 
-    config = build_config(
+    strategy_bytes = strategy_text.encode("utf-8")
+    strategy_sha = hashlib.sha256(strategy_bytes).hexdigest()
+
+    root = Path(runs_dir) if runs_dir is not None else get_runs_dir()
+    config_index = check_new_trial(
+        idea,
+        strategy_sha,
+        list(codes),
+        root,
         policy,
-        codes,
-        start_date=start_date,
-        evaluation_start_date=evaluation_start_date,
     )
 
-    runs_dir = get_runs_dir()
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = RunStateStore().create_run_dir(runs_dir)
+    config = build_config(policy, codes)
+
+    root.mkdir(parents=True, exist_ok=True)
+    run_dir = RunStateStore().create_run_dir(root)
 
     try:
         (run_dir / "config.json").write_text(
             json.dumps(config, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        strategy_bytes = strategy_text.encode("utf-8")
         (run_dir / "code" / "signal_engine.py").write_bytes(strategy_bytes)
 
-        strategy_sha = hashlib.sha256(strategy_bytes).hexdigest()
         commit, dirty = _git_snapshot(_repo_root())
         meta = {
             "idea": idea,
@@ -190,7 +198,7 @@ def run_screening(
             json.dumps(card.to_dict(), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        return run_dir, card
+        return run_dir, card, config_index
     except Exception as exc:
         raise TrialFailed(run_dir, exc) from exc
 
@@ -208,12 +216,6 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Instrument codes, e.g. BTC-USDT",
     )
-    parser.add_argument("--start-date", default=None, help="Override data start date (YYYY-MM-DD)")
-    parser.add_argument(
-        "--evaluation-start-date",
-        default=None,
-        help="Override evaluation start date (YYYY-MM-DD)",
-    )
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -222,14 +224,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         validate_idea(args.idea)
-        run_dir, card = run_screening(
+        run_dir, card, _config_index = run_screening(
             args.strategy,
             args.codes,
             idea=args.idea,
-            start_date=args.start_date,
-            evaluation_start_date=args.evaluation_start_date,
         )
-    except ValueError as exc:
+    except (ValueError, TrialRefused) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
     except TrialFailed as exc:

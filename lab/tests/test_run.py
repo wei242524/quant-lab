@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from lab.screening.policy import SCREENING, ScreeningPolicy
 from lab.screening.run import build_config, main, run_screening
 from lab.screening.scorecard import compute_equity_stats
+from lab.screening.trial_guard import TrialRefused, config_fingerprint
 
 
 def test_end_date_okx_stamp_close_within_cutoff() -> None:
@@ -22,16 +24,11 @@ def test_end_date_okx_stamp_close_within_cutoff() -> None:
     assert close_ts <= SCREENING.cutoff_utc
 
 
-def test_build_config_uses_policy_end_date_and_fees() -> None:
-    cfg = build_config(
-        SCREENING,
-        ["BTC-USDT"],
-        start_date="2019-01-01",
-        evaluation_start_date="2019-06-01",
-    )
+def test_build_config_uses_policy_dates_and_fees() -> None:
+    cfg = build_config(SCREENING, ["BTC-USDT"])
     assert cfg["end_date"] == SCREENING.end_date
-    assert cfg["start_date"] == "2019-01-01"
-    assert cfg["evaluation_start_date"] == "2019-06-01"
+    assert cfg["start_date"] == SCREENING.default_start_date
+    assert cfg["evaluation_start_date"] == SCREENING.default_evaluation_start_date
     assert cfg["maker_rate"] == SCREENING.fee_per_side
     assert cfg["taker_rate"] == SCREENING.fee_per_side
     assert cfg["commission"] == SCREENING.fee_per_side
@@ -41,16 +38,31 @@ def test_build_config_uses_policy_end_date_and_fees() -> None:
     assert cfg["interval"] == "1D"
 
 
-def test_build_config_rejects_empty_codes_and_bad_eval_start() -> None:
+def test_build_config_rejects_empty_codes() -> None:
     with pytest.raises(ValueError, match="codes"):
         build_config(SCREENING, [])
-    with pytest.raises(ValueError, match="evaluation_start_date"):
-        build_config(
+
+
+def test_build_config_and_run_screening_reject_date_overrides() -> None:
+    sig = inspect.signature(build_config)
+    assert "start_date" not in sig.parameters
+    assert "evaluation_start_date" not in sig.parameters
+    with pytest.raises(TypeError):
+        build_config(  # type: ignore[call-arg]
             SCREENING,
             ["BTC-USDT"],
-            start_date="2020-01-01",
-            evaluation_start_date="2019-01-01",
+            start_date="2019-01-01",
         )
+    with pytest.raises(TypeError):
+        build_config(  # type: ignore[call-arg]
+            SCREENING,
+            ["BTC-USDT"],
+            evaluation_start_date="2019-06-01",
+        )
+
+    run_sig = inspect.signature(run_screening)
+    assert "start_date" not in run_sig.parameters
+    assert "evaluation_start_date" not in run_sig.parameters
 
 
 def test_build_config_passes_backtest_schema() -> None:
@@ -187,13 +199,29 @@ class SignalEngine:
 """
 
 
-def test_run_screening_writes_expected_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    strategy = tmp_path / "my_strategy.py"
-    strategy_src = _VALID_STRATEGY
-    strategy.write_text(strategy_src, encoding="utf-8")
-    expected_sha = hashlib.sha256(strategy_src.encode("utf-8")).hexdigest()
+def _plant_run(
+    runs_dir: Path,
+    *,
+    idea: str,
+    strategy_sha: str,
+    codes: list[str],
+    run_id: str,
+    created_at: str,
+) -> None:
+    path = runs_dir / run_id
+    path.mkdir(parents=True)
+    meta = {
+        "idea": idea,
+        "strategy_sha256": strategy_sha,
+        "codes": list(codes),
+        "created_at_utc": created_at,
+    }
+    (path / "lab_meta.json").write_text(
+        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+    )
 
-    runs_root = tmp_path / "runs"
+
+def _patch_fake_backtest(monkeypatch: pytest.MonkeyPatch, runs_root: Path) -> None:
     monkeypatch.setattr("lab.screening.run.get_runs_dir", lambda: runs_root)
     monkeypatch.setattr("lab.screening.trials.get_runs_dir", lambda: runs_root)
 
@@ -206,14 +234,34 @@ def test_run_screening_writes_expected_files(tmp_path: Path, monkeypatch: pytest
         "lab.screening.run.FileRoots.from_config",
         classmethod(lambda cls, config: object()),
     )
-    monkeypatch.setattr("lab.screening.run.get_env_config", lambda: type("C", (), {"api": object()})())
+    monkeypatch.setattr(
+        "lab.screening.run.get_env_config",
+        lambda: type("C", (), {"api": object()})(),
+    )
 
-    run_dir, card = run_screening(strategy, ["BTC-USDT"], idea="ma-cross")
+
+def test_run_screening_writes_expected_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy = tmp_path / "my_strategy.py"
+    strategy_src = _VALID_STRATEGY
+    strategy.write_text(strategy_src, encoding="utf-8")
+    expected_sha = hashlib.sha256(strategy_src.encode("utf-8")).hexdigest()
+
+    runs_root = tmp_path / "runs"
+    _patch_fake_backtest(monkeypatch, runs_root)
+
+    run_dir, card, config_index = run_screening(
+        strategy, ["BTC-USDT"], idea="ma-cross"
+    )
     assert card.verdict == "PASS"
+    assert config_index == 1
     assert run_dir.parent == runs_root
 
     cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     assert cfg["end_date"] == SCREENING.end_date
+    assert cfg["start_date"] == SCREENING.default_start_date
+    assert cfg["evaluation_start_date"] == SCREENING.default_evaluation_start_date
     assert cfg["benchmark"] == "BTC-USDT"
     assert cfg["maker_rate"] == cfg["taker_rate"] == cfg["commission"] == SCREENING.fee_per_side
 
@@ -238,7 +286,25 @@ def test_cli_invalid_idea_exit_2() -> None:
     assert main(["--idea", "Bad_Idea", "--strategy", "x.py", "--codes", "BTC-USDT"]) == 2
 
 
-def test_cli_exception_after_run_dir_exit_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_start_date_argparse_error_exit_2() -> None:
+    code = main(
+        [
+            "--idea",
+            "demo",
+            "--strategy",
+            "x.py",
+            "--codes",
+            "BTC-USDT",
+            "--start-date",
+            "2019-01-01",
+        ]
+    )
+    assert code == 2
+
+
+def test_cli_exception_after_run_dir_exit_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     strategy = tmp_path / "s.py"
     strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
     runs_root = tmp_path / "runs"
@@ -252,7 +318,10 @@ def test_cli_exception_after_run_dir_exit_1(tmp_path: Path, monkeypatch: pytest.
         "lab.screening.run.FileRoots.from_config",
         classmethod(lambda cls, config: object()),
     )
-    monkeypatch.setattr("lab.screening.run.get_env_config", lambda: type("C", (), {"api": object()})())
+    monkeypatch.setattr(
+        "lab.screening.run.get_env_config",
+        lambda: type("C", (), {"api": object()})(),
+    )
 
     code = main(
         [
@@ -286,7 +355,9 @@ def test_cli_codecheck_failure_exit_2_no_run_dir(
         created_before = True
         raise AssertionError("create_run_dir must not be called after codecheck failure")
 
-    monkeypatch.setattr("lab.screening.run.RunStateStore.create_run_dir", should_not_create)
+    monkeypatch.setattr(
+        "lab.screening.run.RunStateStore.create_run_dir", should_not_create
+    )
 
     code = main(
         [
@@ -301,6 +372,165 @@ def test_cli_codecheck_failure_exit_2_no_run_dir(
     assert code == 2
     assert created_before is False
     assert not runs_root.exists() or list(runs_root.iterdir()) == []
+
+
+def test_cli_config_cap_new_fingerprint_exit_2_no_run_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    idea = "cap-idea"
+    strategy = tmp_path / "new.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    for i in range(3):
+        _plant_run(
+            runs_root,
+            idea=idea,
+            strategy_sha=f"{'a' * 63}{i}",
+            codes=["BTC-USDT"],
+            run_id=f"old{i}",
+            created_at=f"2020-01-0{i + 1}T00:00:00Z",
+        )
+    before = {p.name for p in runs_root.iterdir()}
+    _patch_fake_backtest(monkeypatch, runs_root)
+    create_called = False
+
+    def should_not_create(*args, **kwargs):  # noqa: ANN002, ANN003
+        nonlocal create_called
+        create_called = True
+        raise AssertionError("create_run_dir must not be called when trial refused")
+
+    monkeypatch.setattr(
+        "lab.screening.run.RunStateStore.create_run_dir", should_not_create
+    )
+
+    code = main(
+        [
+            "--idea",
+            idea,
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+        ]
+    )
+    assert code == 2
+    assert create_called is False
+    assert {p.name for p in runs_root.iterdir()} == before
+
+
+def test_cli_corrupt_lab_meta_exit_2_no_run_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy = tmp_path / "s.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    bad = runs_root / "corrupt_run"
+    bad.mkdir(parents=True)
+    (bad / "lab_meta.json").write_text("{not-json", encoding="utf-8")
+    before = {p.name for p in runs_root.iterdir()}
+    _patch_fake_backtest(monkeypatch, runs_root)
+    create_called = False
+
+    def should_not_create(*args, **kwargs):  # noqa: ANN002, ANN003
+        nonlocal create_called
+        create_called = True
+        raise AssertionError("create_run_dir must not be called when meta is corrupt")
+
+    monkeypatch.setattr(
+        "lab.screening.run.RunStateStore.create_run_dir", should_not_create
+    )
+
+    code = main(
+        [
+            "--idea",
+            "demo",
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+        ]
+    )
+    assert code == 2
+    assert create_called is False
+    assert {p.name for p in runs_root.iterdir()} == before
+
+
+def test_cli_existing_fingerprint_proceeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    idea = "same-fp"
+    strategy = tmp_path / "s.py"
+    strategy_src = _VALID_STRATEGY
+    strategy.write_text(strategy_src, encoding="utf-8")
+    strategy_sha = hashlib.sha256(strategy_src.encode("utf-8")).hexdigest()
+    codes = ["BTC-USDT"]
+    runs_root = tmp_path / "runs"
+    for i in range(3):
+        sha = strategy_sha if i == 0 else f"{'b' * 63}{i}"
+        _plant_run(
+            runs_root,
+            idea=idea,
+            strategy_sha=sha,
+            codes=codes,
+            run_id=f"exist{i}",
+            created_at=f"2020-03-0{i + 1}T00:00:00Z",
+        )
+    assert config_fingerprint(strategy_sha, codes) == config_fingerprint(
+        strategy_sha, codes
+    )
+    before = {p.name for p in runs_root.iterdir()}
+    _patch_fake_backtest(monkeypatch, runs_root)
+
+    code = main(
+        [
+            "--idea",
+            idea,
+            "--strategy",
+            str(strategy),
+            "--codes",
+            "BTC-USDT",
+        ]
+    )
+    assert code == 0
+    after = {p.name for p in runs_root.iterdir()}
+    assert len(after - before) == 1
+
+
+def test_run_screening_refuses_before_create_run_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy = tmp_path / "s.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    for i in range(3):
+        _plant_run(
+            runs_root,
+            idea="refuse-me",
+            strategy_sha=f"{'c' * 63}{i}",
+            codes=["ETH-USDT"],
+            run_id=f"r{i}",
+            created_at=f"2020-04-0{i + 1}T00:00:00Z",
+        )
+    _patch_fake_backtest(monkeypatch, runs_root)
+    create_called = False
+
+    def should_not_create(*args, **kwargs):  # noqa: ANN002, ANN003
+        nonlocal create_called
+        create_called = True
+        raise AssertionError("must not create run dir")
+
+    monkeypatch.setattr(
+        "lab.screening.run.RunStateStore.create_run_dir", should_not_create
+    )
+
+    with pytest.raises(TrialRefused, match="config cap"):
+        run_screening(
+            strategy,
+            ["ETH-USDT"],
+            idea="refuse-me",
+            runs_dir=runs_root,
+        )
+    assert create_called is False
 
 
 def test_policy_screening_defaults() -> None:
