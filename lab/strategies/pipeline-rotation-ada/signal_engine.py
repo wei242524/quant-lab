@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-# Number of closes needed for a 28-bar return (close[t] / close[t-28] - 1).
+# Lookback for a 28-bar return (close[t] / close[t-28] - 1). Min closes = this + 1.
 _RETURN_LOOKBACK_BARS = 28
-_MIN_CLOSES = _RETURN_LOOKBACK_BARS + 1
 
 
 def _iso_week_key(ts: pd.Timestamp) -> tuple[int, int]:
@@ -27,11 +26,12 @@ def _decision_bars(union_index: pd.DatetimeIndex) -> list[pd.Timestamp]:
 
 def _bar_return(closes: pd.Series, decision_ts: pd.Timestamp) -> float | None:
     """28-bar return from closes at or before decision_ts, or None if ineligible."""
+    min_closes = _RETURN_LOOKBACK_BARS + 1
     hist = closes.loc[:decision_ts].dropna()
-    if len(hist) < _MIN_CLOSES:
+    if len(hist) < min_closes:
         return None
     last = float(hist.iloc[-1])
-    past = float(hist.iloc[-_MIN_CLOSES])
+    past = float(hist.iloc[-min_closes])
     if past == 0.0:
         return None
     return last / past - 1.0

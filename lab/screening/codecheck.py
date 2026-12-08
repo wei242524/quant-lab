@@ -178,6 +178,48 @@ def _has_signal_engine(tree: ast.AST) -> bool:
     return False
 
 
+class _SourceView:
+    """Duck-typed Path view so the engine validator can read an in-memory string.
+
+    Matches the shape used by ``agent/src/tools/paper_trade/strategy_exec.py``
+    (``read_text`` + ``str``); the engine's ``_validate_signal_engine_source``
+    only needs those.
+    """
+
+    def __init__(self, source: str, filename: str = "<strategy>") -> None:
+        self._source = source
+        self._filename = filename
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        return self._source
+
+    def __str__(self) -> str:
+        return self._filename
+
+
+def _engine_source_violations(source: str) -> list[str]:
+    """Run the engine's AST load-time checks; any exception becomes a violation.
+
+    Calls the private upstream ``backtest.runner._validate_signal_engine_source``
+    on purpose (single source of the engine's load rules). If upstream renames
+    it, the import fails and every strategy is refused.
+    """
+    # Same import path as paper_trade/strategy_exec.py and research_lab/execution.py.
+    # Lab also imports from the engine package elsewhere (e.g. scorecard →
+    # backtest.metrics; research/okx_coverage → backtest.loaders.okx).
+    try:
+        from backtest.runner import _validate_signal_engine_source
+    except Exception as exc:  # noqa: BLE001 — fail closed if upstream moves
+        return [
+            f"engine source check unavailable ({type(exc).__name__}: {exc})"
+        ]
+    try:
+        _validate_signal_engine_source(_SourceView(source))
+    except Exception as exc:  # noqa: BLE001 — any exception is a violation
+        return [f"engine source check: {type(exc).__name__}: {exc}"]
+    return []
+
+
 def check_strategy_source(source: str) -> list[str]:
     """Return allowlist violations for strategy source. Empty list means OK."""
     try:
@@ -191,5 +233,8 @@ def check_strategy_source(source: str) -> list[str]:
     violations.extend(_check_calls_attrs_and_names(tree))
     if not _has_signal_engine(tree):
         violations.append("missing class SignalEngine with method generate")
+    # Lab safety checks first; only if they pass, apply the engine load rules.
+    if not violations:
+        violations.extend(_engine_source_violations(source))
     # Stable, de-duplicated order for tests and logs.
     return list(dict.fromkeys(violations))

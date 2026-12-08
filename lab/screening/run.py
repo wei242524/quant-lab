@@ -21,9 +21,9 @@ from src.core.state import RunStateStore
 from src.tools.backtest_tool import run_backtest
 from src.tools.path_utils import FileRoots
 
-from lab.screening.codecheck import check_strategy_source
 from lab.screening.gate import check_run
 from lab.screening.policy import SCREENING, ScreeningPolicy, idea_kind
+from lab.screening.preflight import preflight_strategy
 from lab.screening.scorecard import Scorecard, score_run, verdict_exit_code
 from lab.screening.trial_guard import TrialRefused, check_new_trial
 
@@ -186,11 +186,9 @@ def run_screening(
         raise ValueError(f"strategy file must be a .py file: {strategy_path}")
 
     strategy_text = strategy_path.read_text(encoding="utf-8")
-    violations = check_strategy_source(strategy_text)
-    if violations:
-        raise ValueError(
-            "strategy codecheck failed:\n" + "\n".join(violations)
-        )
+    # Fail before trial_guard / create_run_dir so a load-format error cannot
+    # spend a config slot (engine source + class checks + synthetic smoke).
+    preflight_strategy(strategy_text)
 
     strategy_bytes = strategy_text.encode("utf-8")
     strategy_sha = hashlib.sha256(strategy_bytes).hexdigest()

@@ -11,24 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import pandas as pd
-
 from src.config.accessor import get_env_config
 from src.product.tool_policy import ToolPolicy
 from src.providers.chat import ChatLLM
 
-from lab.screening.codecheck import check_strategy_source
+from lab.screening.preflight import preflight_strategy
 from lab.screening.run import validate_idea
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SYSTEM_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "draft_system.md"
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 _MAX_RETRIES = 2
-_SMOKE_BARS = 400
-_SMOKE_WARMUP = 100
-_SMOKE_CODES = ("AAA-USDT", "BBB-USDT")
-_SMOKE_SEED = 0
 
 
 def _strategies_dir() -> Path:
@@ -60,63 +53,6 @@ def extract_python_block(text: str) -> str:
     if not code.strip():
         raise ValueError("python code block is empty")
     return code + "\n"
-
-
-def _synthetic_ohlcv(n_bars: int = _SMOKE_BARS, seed: int = _SMOKE_SEED) -> pd.DataFrame:
-    """Deterministic positive-price random-walk OHLCV (synthetic only)."""
-    rng = np.random.default_rng(seed)
-    idx = pd.date_range("2000-01-01", periods=n_bars, freq="D")
-    rets = rng.normal(loc=0.0, scale=0.01, size=n_bars)
-    close = 100.0 * np.cumprod(1.0 + rets)
-    close = np.maximum(close, 1e-6)
-    open_ = np.concatenate([[close[0]], close[:-1]])
-    high = np.maximum(open_, close) * (1.0 + 0.001)
-    low = np.minimum(open_, close) * (1.0 - 0.001)
-    low = np.maximum(low, 1e-6)
-    volume = np.full(n_bars, 1_000.0)
-    return pd.DataFrame(
-        {"open": open_, "high": high, "low": low, "close": close, "volume": volume},
-        index=idx,
-    )
-
-
-def smoke_test_strategy(source: str) -> None:
-    """Execute SignalEngine.generate on synthetic frames; raise ValueError on failure."""
-    namespace: dict[str, Any] = {"__name__": "signal_engine"}
-    exec(compile(source, "<draft_strategy>", "exec"), namespace, namespace)  # noqa: S102
-    engine_cls = namespace.get("SignalEngine")
-    if engine_cls is None:
-        raise ValueError("SignalEngine class missing after exec")
-    engine = engine_cls()
-    frame_a = _synthetic_ohlcv(seed=_SMOKE_SEED)
-    frame_b = _synthetic_ohlcv(seed=_SMOKE_SEED + 1)
-    data_map = {_SMOKE_CODES[0]: frame_a, _SMOKE_CODES[1]: frame_b}
-    signals = engine.generate(data_map)
-    if not isinstance(signals, dict):
-        raise ValueError(f"generate() must return dict, got {type(signals).__name__}")
-    if set(signals) != set(_SMOKE_CODES):
-        raise ValueError(
-            f"generate() keys must be exactly {list(_SMOKE_CODES)}, got {sorted(signals)}"
-        )
-    for code, frame in data_map.items():
-        series = signals[code]
-        if not isinstance(series, pd.Series):
-            raise ValueError(f"{code}: expected pd.Series, got {type(series).__name__}")
-        if not series.index.equals(frame.index):
-            raise ValueError(f"{code}: Series index must equal the frame index")
-        tail = series.iloc[_SMOKE_WARMUP:]
-        if not np.isfinite(tail.to_numpy(dtype=float)).all():
-            raise ValueError(f"{code}: non-finite values after the first {_SMOKE_WARMUP} bars")
-        values = tail.to_numpy(dtype=float)
-        if (values < 0.0).any() or (values > 1.0).any():
-            raise ValueError(f"{code}: values must stay within [0, 1] after warmup")
-
-
-def _validate_and_smoke(source: str) -> None:
-    violations = check_strategy_source(source)
-    if violations:
-        raise ValueError("codecheck failed:\n" + "\n".join(violations))
-    smoke_test_strategy(source)
 
 
 def _append_log(path: Path, entry: dict[str, Any]) -> None:
@@ -188,7 +124,8 @@ def draft_strategy(
         outcome = "error"
         try:
             source = extract_python_block(raw)
-            _validate_and_smoke(source)
+            # Keep retry behaviour: failure messages go back to the LLM.
+            preflight_strategy(source)
             outcome = "success"
             _append_log(
                 log_path,
