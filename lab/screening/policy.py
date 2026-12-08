@@ -33,8 +33,33 @@ class ScreeningPolicy:
     min_round_trips: int = 10
     # Max distinct (strategy, codes) fingerprints allowed per idea.
     max_configs_per_idea: int = 3
+    # Ideas classified as pipeline tests (grow only by commit).
+    test_ideas: tuple[str, ...] = ("ma-cross", "unlabeled")
+    # Ideas allowed to lack lab_meta "kind" (fixed forever; pre-kind records).
+    legacy_ideas_without_kind: tuple[str, ...] = ("ma-cross", "unlabeled")
     # PASS iff gate passes AND strategy Sharpe > benchmark Sharpe
     # AND round_trips >= min_round_trips; else REJECT (or VOID on gate/errors).
 
 
 SCREENING = ScreeningPolicy()
+
+
+def resolve_idea(raw: object) -> str:
+    """Normalize a lab_meta idea value to a slug, or raise on malformed types.
+
+    ``None`` / missing (caller passes ``None``) and blank strings become
+    ``"unlabeled"``. Non-string values fail closed with ``ValueError``.
+    """
+    if raw is None:
+        return "unlabeled"
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return "unlabeled"
+        return stripped
+    raise ValueError(f"invalid idea value (expected str or None): {raw!r}")
+
+
+def idea_kind(idea: object, policy: ScreeningPolicy = SCREENING) -> str:
+    """Return "research" or "test" for an idea slug (no prefix rules)."""
+    return "test" if resolve_idea(idea) in policy.test_ideas else "research"

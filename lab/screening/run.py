@@ -21,7 +21,7 @@ from src.tools.path_utils import FileRoots
 
 from lab.screening.codecheck import check_strategy_source
 from lab.screening.gate import check_run
-from lab.screening.policy import SCREENING, ScreeningPolicy
+from lab.screening.policy import SCREENING, ScreeningPolicy, idea_kind
 from lab.screening.scorecard import Scorecard, score_run, verdict_exit_code
 from lab.screening.trial_guard import TrialRefused, check_new_trial
 
@@ -165,6 +165,7 @@ def run_screening(
         commit, dirty = _git_snapshot(_repo_root())
         meta = {
             "idea": idea,
+            "kind": idea_kind(idea, policy),
             "strategy_path": str(strategy_path),
             "strategy_sha256": strategy_sha,
             "policy": _policy_as_dict(policy),

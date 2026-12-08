@@ -110,15 +110,18 @@ def _plant_run(
     codes: list[str],
     run_id: str,
     created_at: str,
+    kind: str | None = "research",
 ) -> None:
     path = runs_dir / run_id
     path.mkdir(parents=True)
-    meta = {
+    meta: dict[str, Any] = {
         "idea": idea,
         "strategy_sha256": strategy_sha,
         "codes": list(codes),
         "created_at_utc": created_at,
     }
+    if kind is not None:
+        meta["kind"] = kind
     (path / "lab_meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
@@ -136,7 +139,8 @@ def _fake_card(run_dir: Path, idea: str, verdict: str = "PASS") -> Scorecard:
         years=5.0,
         t_stat=1.2,
         trials_for_idea=1,
-        trials_total=1,
+        trials_research_total=1,
+        trials_test_total=0,
         repo_dirty=False,
         gate={"passed": True, "violations": []},
     )

@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from lab.screening.gate import check_run
-from lab.screening.policy import SCREENING, ScreeningPolicy
+from lab.screening.policy import SCREENING, ScreeningPolicy, resolve_idea
 
 _DEGENERATE_DISPERSION_ATOL = 1e-12
 
@@ -44,7 +44,8 @@ class Scorecard:
     years: float | None
     t_stat: float | None
     trials_for_idea: int
-    trials_total: int
+    trials_research_total: int
+    trials_test_total: int
     repo_dirty: bool
     gate: dict[str, Any] = field(default_factory=dict)
 
@@ -143,10 +144,15 @@ def _empty_side() -> dict[str, float | None]:
     return {"total_return": None, "sharpe": None, "max_drawdown": None}
 
 
-def _trial_counts(idea: str, runs_dir: Path | None = None) -> tuple[int, int]:
-    from lab.screening.trials import count_trials, total_trials
+def _trial_counts(
+    idea: str, runs_dir: Path | None = None
+) -> tuple[int, int, int]:
+    """Return ``(trials_for_idea, trials_research_total, trials_test_total)``."""
+    from lab.screening.trials import count_trials, count_trials_by_kind
 
-    return count_trials(idea, runs_dir=runs_dir), total_trials(runs_dir=runs_dir)
+    for_idea = count_trials(idea, runs_dir=runs_dir)
+    research, test = count_trials_by_kind(runs_dir=runs_dir)
+    return for_idea, research, test
 
 
 def _rel_diff(a: float, b: float) -> float:
@@ -164,7 +170,7 @@ def _matches_stored(ours: float, stored: float, decimals: int | None) -> bool:
 def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
     """Build a fail-closed screening scorecard for one lab run directory."""
     run_dir = Path(run_dir)
-    idea = "unlabeled"
+    idea = resolve_idea(None)
     repo_dirty = False
     gate_dict: dict[str, Any] = {}
     strategy = _empty_side()
@@ -176,7 +182,7 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
     try:
         meta_path = run_dir / "lab_meta.json"
         if not meta_path.is_file():
-            for_idea, total = _trial_counts(idea)
+            for_idea, research_n, test_n = _trial_counts(idea)
             return Scorecard(
                 run_dir=str(run_dir),
                 idea=idea,
@@ -188,22 +194,20 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
                 years=None,
                 t_stat=None,
                 trials_for_idea=for_idea,
-                trials_total=total,
+                trials_research_total=research_n,
+                trials_test_total=test_n,
                 repo_dirty=False,
                 gate={},
             )
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        raw_idea = meta.get("idea")
-        idea = str(raw_idea).strip() if raw_idea else "unlabeled"
-        if not idea:
-            idea = "unlabeled"
+        idea = resolve_idea(meta.get("idea"))
         repo_dirty = bool(meta.get("repo_dirty", False))
 
         gate = check_run(run_dir, policy)
         gate_dict = gate.to_dict()
         if not gate.passed:
-            for_idea, total = _trial_counts(idea)
+            for_idea, research_n, test_n = _trial_counts(idea)
             return Scorecard(
                 run_dir=str(run_dir),
                 idea=idea,
@@ -215,7 +219,8 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
                 years=None,
                 t_stat=None,
                 trials_for_idea=for_idea,
-                trials_total=total,
+                trials_research_total=research_n,
+                trials_test_total=test_n,
                 repo_dirty=repo_dirty,
                 gate=gate_dict,
             )
@@ -285,7 +290,7 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
         ):
             mismatch_reasons.append("SHARPE_MISMATCH")
         if mismatch_reasons:
-            for_idea, total = _trial_counts(idea)
+            for_idea, research_n, test_n = _trial_counts(idea)
             return Scorecard(
                 run_dir=str(run_dir),
                 idea=idea,
@@ -297,7 +302,8 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
                 years=strat_stats["years"],
                 t_stat=None,
                 trials_for_idea=for_idea,
-                trials_total=total,
+                trials_research_total=research_n,
+                trials_test_total=test_n,
                 repo_dirty=repo_dirty,
                 gate=gate_dict,
             )
@@ -322,7 +328,7 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
             reasons.append("TOO_FEW_TRADES")
 
         verdict = "REJECT" if reasons else "PASS"
-        for_idea, total = _trial_counts(idea)
+        for_idea, research_n, test_n = _trial_counts(idea)
         return Scorecard(
             run_dir=str(run_dir),
             idea=idea,
@@ -334,12 +340,13 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
             years=years,
             t_stat=t_stat,
             trials_for_idea=for_idea,
-            trials_total=total,
+            trials_research_total=research_n,
+            trials_test_total=test_n,
             repo_dirty=repo_dirty,
             gate=gate_dict,
         )
     except Exception as exc:  # noqa: BLE001 — fail closed
-        for_idea, total = _trial_counts(idea)
+        for_idea, research_n, test_n = _trial_counts(idea)
         return Scorecard(
             run_dir=str(run_dir),
             idea=idea,
@@ -351,7 +358,8 @@ def score_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> Scorecard:
             years=years,
             t_stat=t_stat,
             trials_for_idea=for_idea,
-            trials_total=total,
+            trials_research_total=research_n,
+            trials_test_total=test_n,
             repo_dirty=repo_dirty,
             gate={**gate_dict, "scorecard_error": f"{type(exc).__name__}: {exc}"},
         )

@@ -107,7 +107,7 @@ def screen(
     codes = load_codes(idea_dir / "codes.txt")
     root = Path(runs_dir) if runs_dir is not None else get_runs_dir()
     # Fail-closed inventory + early cap check before any LLM call (cost).
-    existing_ordered = collect_idea_fingerprints(idea, root)
+    existing_ordered = collect_idea_fingerprints(idea, root, policy)
     max_configs = policy.max_configs_per_idea
 
     drafting = _needs_draft(idea_dir, redraft=redraft)

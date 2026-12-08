@@ -207,15 +207,18 @@ def _plant_run(
     codes: list[str],
     run_id: str,
     created_at: str,
+    kind: str | None = "research",
 ) -> None:
     path = runs_dir / run_id
     path.mkdir(parents=True)
-    meta = {
+    meta: dict = {
         "idea": idea,
         "strategy_sha256": strategy_sha,
         "codes": list(codes),
         "created_at_utc": created_at,
     }
+    if kind is not None:
+        meta["kind"] = kind
     (path / "lab_meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
@@ -271,6 +274,7 @@ def test_run_screening_writes_expected_files(
     meta = json.loads((run_dir / "lab_meta.json").read_text(encoding="utf-8"))
     assert meta["strategy_sha256"] == expected_sha
     assert meta["idea"] == "ma-cross"
+    assert meta["kind"] == "test"
     assert meta["codes"] == ["BTC-USDT"]
     assert meta["end_date"] == SCREENING.end_date
     assert "policy" in meta and meta["policy"]["cutoff_utc"].startswith("2023-01-01")

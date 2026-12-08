@@ -24,18 +24,20 @@ def _write_lab_meta(
     idea: str = "demo",
     evaluation_start_date: str = "2018-01-01",
     repo_dirty: bool = False,
+    kind: str | None = "research",
 ) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict = {
+        "idea": idea,
+        "evaluation_start_date": evaluation_start_date,
+        "repo_dirty": repo_dirty,
+        "created_at_utc": "2026-01-01T00:00:00Z",
+        "strategy_sha256": "abc",
+    }
+    if kind is not None:
+        payload["kind"] = kind
     (run_dir / "lab_meta.json").write_text(
-        json.dumps(
-            {
-                "idea": idea,
-                "evaluation_start_date": evaluation_start_date,
-                "repo_dirty": repo_dirty,
-                "created_at_utc": "2026-01-01T00:00:00Z",
-                "strategy_sha256": "abc",
-            }
-        ),
+        json.dumps(payload),
         encoding="utf-8",
     )
 
@@ -179,9 +181,9 @@ def _many_trades(n_trips: int, start: str = "2018-01-02") -> pd.DataFrame:
 
 
 def test_pass_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
-    _write_lab_meta(run_dir, idea="ma-cross")
+    _write_lab_meta(run_dir, idea="ma-cross", kind="test")
     _write_gate_ok_files(run_dir, _growing_vs_flat(), _many_trades(12))
     card = score_run(run_dir)
     assert card.verdict == "PASS"
@@ -191,7 +193,7 @@ def test_pass_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_reject_sharpe_not_above(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     eq = _growing_vs_flat()
@@ -204,7 +206,7 @@ def test_reject_sharpe_not_above(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_reject_too_few_trades(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     _write_gate_ok_files(run_dir, _growing_vs_flat(), _many_trades(3))
@@ -214,7 +216,7 @@ def test_reject_too_few_trades(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_reject_both_reasons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     eq = _growing_vs_flat()
@@ -226,7 +228,7 @@ def test_reject_both_reasons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_gate_failure_void(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (0, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (0, 0, 1))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     (run_dir / "state.json").write_text(json.dumps({"status": "failed"}), encoding="utf-8")
@@ -237,7 +239,7 @@ def test_gate_failure_void(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_missing_lab_meta_void(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (0, 0))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (0, 0, 0))
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     card = score_run(run_dir)
@@ -249,7 +251,7 @@ def test_missing_lab_meta_void(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def test_strategy_total_return_mismatch_void(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     _write_gate_ok_files(run_dir, _growing_vs_flat(), _many_trades(12))
@@ -264,7 +266,7 @@ def test_strategy_total_return_mismatch_void(
 def test_benchmark_return_within_half_ulp_passes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     eq = _growing_vs_flat()
@@ -289,7 +291,7 @@ def test_benchmark_return_within_half_ulp_passes(
 def test_benchmark_return_beyond_half_ulp_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     _write_gate_ok_files(run_dir, _growing_vs_flat(), _many_trades(12))
@@ -306,7 +308,7 @@ def test_benchmark_return_beyond_half_ulp_fails(
 
 
 def test_corrupt_metrics_void(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     _write_gate_ok_files(run_dir, _growing_vs_flat(), _many_trades(12))
@@ -421,7 +423,7 @@ def test_round_trips_include_eob_exclude_pre_eval() -> None:
 
 
 def test_t_stat_formula(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1))
+    monkeypatch.setattr("lab.screening.scorecard._trial_counts", lambda idea, runs_dir=None: (1, 1, 0))
     run_dir = tmp_path / "run"
     _write_lab_meta(run_dir)
     _write_gate_ok_files(run_dir, _growing_vs_flat(30), _many_trades(12))

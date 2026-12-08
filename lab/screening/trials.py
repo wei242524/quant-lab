@@ -9,8 +9,14 @@ from typing import Any
 
 from src.config.paths import get_runs_dir
 
+from lab.screening.policy import SCREENING, ScreeningPolicy, resolve_idea
+from lab.screening.trial_guard import TrialRefused, resolve_kind_label
 
-def list_trials(runs_dir: Path | None = None) -> list[dict[str, Any]]:
+
+def list_trials(
+    runs_dir: Path | None = None,
+    policy: ScreeningPolicy = SCREENING,
+) -> list[dict[str, Any]]:
     """Return one summary dict per run directory that contains lab_meta.json."""
     root = Path(runs_dir) if runs_dir is not None else get_runs_dir()
     if not root.is_dir():
@@ -27,10 +33,16 @@ def list_trials(runs_dir: Path | None = None) -> list[dict[str, Any]]:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        idea = meta.get("idea")
-        idea_s = str(idea).strip() if idea else "unlabeled"
-        if not idea_s:
-            idea_s = "unlabeled"
+        if not isinstance(meta, dict):
+            continue
+        try:
+            idea_s = resolve_idea(meta.get("idea"))
+        except ValueError:
+            continue
+        try:
+            kind = resolve_kind_label(meta, run_dir=path, policy=policy)
+        except TrialRefused:
+            kind = None
         verdict = None
         score_path = path / "lab_scorecard.json"
         if score_path.is_file():
@@ -45,6 +57,7 @@ def list_trials(runs_dir: Path | None = None) -> list[dict[str, Any]]:
                 "run_id": path.name,
                 "created_at_utc": meta.get("created_at_utc"),
                 "idea": idea_s,
+                "kind": kind,
                 "strategy_sha256": meta.get("strategy_sha256"),
                 "repo_dirty": bool(meta.get("repo_dirty", False)),
                 "verdict": verdict,
@@ -56,14 +69,27 @@ def list_trials(runs_dir: Path | None = None) -> list[dict[str, Any]]:
 
 
 def count_trials(idea: str, runs_dir: Path | None = None) -> int:
-    label = idea.strip() if idea else "unlabeled"
-    if not label:
-        label = "unlabeled"
+    label = resolve_idea(idea)
     return sum(1 for row in list_trials(runs_dir=runs_dir) if row["idea"] == label)
 
 
 def total_trials(runs_dir: Path | None = None) -> int:
     return len(list_trials(runs_dir=runs_dir))
+
+
+def count_trials_by_kind(
+    runs_dir: Path | None = None,
+    policy: ScreeningPolicy = SCREENING,
+) -> tuple[int, int]:
+    """Return ``(research_total, test_total)`` using resolved kinds."""
+    research = 0
+    test = 0
+    for row in list_trials(runs_dir=runs_dir, policy=policy):
+        if row["kind"] == "research":
+            research += 1
+        elif row["kind"] == "test":
+            test += 1
+    return research, test
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -73,14 +99,25 @@ def main(argv: list[str] | None = None) -> int:
         print("No screening trials found.")
         return 0
 
-    headers = ("run_id", "created_at_utc", "idea", "verdict", "repo_dirty", "strategy_sha256")
+    headers = (
+        "run_id",
+        "created_at_utc",
+        "idea",
+        "kind",
+        "verdict",
+        "repo_dirty",
+        "strategy_sha256",
+    )
     widths = {h: len(h) for h in headers}
     for row in rows:
         for h in headers:
             widths[h] = max(widths[h], len(str(row.get(h))))
 
     def fmt(row: dict[str, Any]) -> str:
-        return "  ".join(str(row.get(h) if row.get(h) is not None else "-").ljust(widths[h]) for h in headers)
+        return "  ".join(
+            str(row.get(h) if row.get(h) is not None else "-").ljust(widths[h])
+            for h in headers
+        )
 
     print("  ".join(h.ljust(widths[h]) for h in headers))
     print("  ".join("-" * widths[h] for h in headers))
@@ -88,10 +125,17 @@ def main(argv: list[str] | None = None) -> int:
         print(fmt(row))
 
     totals: dict[str, int] = {}
+    research = 0
+    test = 0
     for row in rows:
         totals[row["idea"]] = totals.get(row["idea"], 0) + 1
+        if row["kind"] == "research":
+            research += 1
+        elif row["kind"] == "test":
+            test += 1
     print()
-    print(f"total_trials={len(rows)}")
+    print(f"research_trials={research}")
+    print(f"test_trials={test}")
     for idea in sorted(totals):
         print(f"  {idea}: {totals[idea]}")
     return 0
