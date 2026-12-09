@@ -501,6 +501,10 @@ def print_audit_report(
     gaps = provenance.get("gaps") or {}
     print(json.dumps(gaps, indent=2, sort_keys=True) if gaps else "(none)")
 
+    print("--- corporate_action_mixed_bars ---")
+    mixed = provenance.get("corporate_action_mixed_bars") or []
+    print(json.dumps(mixed, indent=2, sort_keys=True) if mixed else "(none)")
+
     print("--- excluded_first_bars ---")
     excluded = provenance.get("excluded_first_bars") or []
     print(json.dumps(excluded, indent=2, sort_keys=True) if excluded else "(none)")

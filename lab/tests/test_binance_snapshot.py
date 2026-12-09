@@ -972,7 +972,7 @@ def _write_spin_off_actions(path: Path) -> Path:
     path.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,"
+        "BCH,spin_off,2018-11-15,2018-11-17,2018-11-17,BCHABCUSDT,BCHSVUSDT,"
         '"1:1 credit; test note"\n',
         encoding="utf-8",
     )
@@ -1170,7 +1170,7 @@ def test_spin_off_missing_or_first_bar_reference_errors(tmp_path: Path) -> None:
     bad_ref.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-15,2018-11-16,BCHABCUSDT,BCHSVUSDT,note\n",
+        "BCH,spin_off,2018-11-15,2018-11-16,2018-11-16,BCHABCUSDT,BCHSVUSDT,note\n",
         encoding="utf-8",
     )
     with pytest.raises(bs.SnapshotError, match="first bar"):
@@ -1188,7 +1188,7 @@ def test_spin_off_missing_or_first_bar_reference_errors(tmp_path: Path) -> None:
     missing.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,MISSINGUSDT,note\n",
+        "BCH,spin_off,2018-11-15,2018-11-17,2018-11-17,BCHABCUSDT,MISSINGUSDT,note\n",
         encoding="utf-8",
     )
     _save_listing(cache, "MISSINGUSDT", [], listed_before_range=False)
@@ -1226,3 +1226,218 @@ def test_spin_off_two_builds_byte_identical(tmp_path: Path) -> None:
         corporate_actions_path=actions,
     )
     assert bs._dir_file_map(out1) == bs._dir_file_map(out2)
+
+
+def test_two_spin_offs_multiply_and_mixed_bar_removed(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    policy = ScreeningPolicy(
+        default_start_date="2020-11-13",
+        end_date="2020-11-20",
+        cutoff_utc=datetime(2023, 1, 1),
+        benchmark="BTC-USDT",
+        interval="1D",
+    )
+    days = [(2020, 11, d) for d in range(13, 21)]
+    btc_key = _write_month_zip(
+        cache,
+        "BTCUSDT",
+        2020,
+        11,
+        [_bar_line(day, o=1.0, h=1.0, low=1.0, c=1.0, quote_vol=1.0) for day in days],
+    )
+    _save_listing(cache, "BTCUSDT", [btc_key], listed_before_range=True)
+
+    # AAAUSDT continuous; first spin removes 11-15; second adjusts from 11-18.
+    aaa_key = _write_month_zip(
+        cache,
+        "AAAUSDT",
+        2020,
+        11,
+        [
+            _bar_line((2020, 11, d), o=100.0, h=110.0, low=90.0, c=105.0, quote_vol=1.0)
+            for d in range(13, 21)
+        ],
+    )
+    _save_listing(cache, "AAAUSDT", [aaa_key], listed_before_range=True)
+    _save_listing(cache, "AAABTC", [], listed_before_range=False)
+
+    # Spun pairs for two actions; reference days are not listing days.
+    spun1 = _write_month_zip(
+        cache,
+        "AAA1USDT",
+        2020,
+        11,
+        [
+            _bar_line((2020, 11, 14), o=10.0, h=10.0, low=10.0, c=10.0, quote_vol=1.0),
+            _bar_line((2020, 11, 16), o=20.0, h=20.0, low=20.0, c=20.0, quote_vol=1.0),
+            _bar_line((2020, 11, 17), o=20.0, h=20.0, low=20.0, c=20.0, quote_vol=1.0),
+        ],
+    )
+    spun2 = _write_month_zip(
+        cache,
+        "AAA2BUSD",
+        2020,
+        11,
+        [
+            _bar_line((2020, 11, 17), o=5.0, h=5.0, low=5.0, c=5.0, quote_vol=1.0),
+            _bar_line((2020, 11, 19), o=25.0, h=25.0, low=25.0, c=25.0, quote_vol=1.0),
+            _bar_line((2020, 11, 20), o=25.0, h=25.0, low=25.0, c=25.0, quote_vol=1.0),
+        ],
+    )
+    _save_listing(cache, "AAA1USDT", [spun1], listed_before_range=True)
+    _save_listing(cache, "AAA2BUSD", [spun2], listed_before_range=True)
+
+    universe = _write_universe(tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (2, "Aaa", "AAA")])
+    smap = _write_map(
+        tmp_path / "m.csv",
+        ["1,BTC,Bitcoin,BTC,,,mapped,ok", "2,AAA,Aaa,AAA,,,mapped,ok"],
+    )
+    actions = tmp_path / "actions.csv"
+    actions.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "AAA,spin_off,2020-11-14,2020-11-16,2020-11-16,AAAUSDT,AAA1USDT,first\n"
+        "AAA,spin_off,2020-11-17,2020-11-18,2020-11-19,AAAUSDT,AAA2BUSD,second\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "snap"
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=actions,
+    )
+    lines = (out / "frames" / "AAA-USDT.csv").read_text(encoding="utf-8").splitlines()
+    by_date = {ln.split(",")[0]: [float(x) for x in ln.split(",")[1:5]] for ln in lines[1:]}
+    assert "2020-11-15" not in by_date  # mixed bar removed
+    factor1 = (100.0 + 20.0) / 100.0  # AAAUSDT + AAA1USDT opens on 2020-11-16
+    factor2 = (100.0 + 25.0) / 100.0  # AAAUSDT + AAA2BUSD opens on 2020-11-19
+    # 11-16..11-17: only factor1; 11-18+: factor1 * factor2
+    assert by_date["2020-11-16"][0] == pytest.approx(100.0 * factor1)
+    assert by_date["2020-11-17"][0] == pytest.approx(100.0 * factor1)
+    assert by_date["2020-11-18"][0] == pytest.approx(100.0 * factor1 * factor2)
+    assert by_date["2020-11-20"][0] == pytest.approx(100.0 * factor1 * factor2)
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    mixed = manifest["provenance"]["corporate_action_mixed_bars"]
+    assert any(
+        m["date"] == "2020-11-15" and m["reason"] == "corporate_action_mixed_bar"
+        for m in mixed
+    )
+    assert "2020-11-15" in manifest["provenance"]["gaps"]["AAA-USDT"]
+    quotes = {a["spun_off_quote"] for a in manifest["provenance"]["corporate_actions"] if a["kind"] == "spin_off"}
+    assert quotes == {"USDT", "BUSD"}
+
+
+def test_spin_off_invalid_date_order_errors(tmp_path: Path) -> None:
+    path = tmp_path / "bad.csv"
+    path.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "BCH,spin_off,2018-11-17,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,note\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bs.SnapshotError, match="last_pre_date < adjust_from_date"):
+        bs.load_corporate_actions(path, known_symbols={"BCH"})
+
+
+def test_record_only_no_price_change_and_in_provenance(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    policy = ScreeningPolicy(
+        default_start_date="2018-01-01",
+        end_date="2018-01-03",
+        cutoff_utc=datetime(2023, 1, 1),
+        benchmark="BTC-USDT",
+        interval="1D",
+    )
+    days = [(2018, 1, d) for d in (1, 2, 3)]
+    for pair, price in [("BTCUSDT", 100.0), ("ETHUSDT", 10.0)]:
+        key = _write_month_zip(
+            cache,
+            pair,
+            2018,
+            1,
+            [
+                _bar_line(
+                    day,
+                    o=price,
+                    h=price + 1.0,
+                    low=price - 1.0,
+                    c=price,
+                    quote_vol=1.0,
+                )
+                for day in days
+            ],
+        )
+        _save_listing(cache, pair, [key], listed_before_range=True)
+    _save_listing(cache, "ETHBTC", [], listed_before_range=False)
+
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (2, "Ethereum", "ETH")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        ["1,BTC,Bitcoin,BTC,,,mapped,ok", "2,ETH,Ethereum,ETH,,,mapped,ok"],
+    )
+    empty = tmp_path / "empty.csv"
+    empty.write_text(",".join(bs._CORPORATE_ACTIONS_HEADER) + "\n", encoding="utf-8")
+    actions = tmp_path / "actions.csv"
+    actions.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        'ETH,record_only,2018-01-01,,,,,"ETHW note only"\n',
+        encoding="utf-8",
+    )
+
+    out_rec = tmp_path / "rec"
+    out_raw = tmp_path / "raw"
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out_rec,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=actions,
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out_raw,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=empty,
+    )
+    assert (out_rec / "frames" / "ETH-USDT.csv").read_bytes() == (
+        out_raw / "frames" / "ETH-USDT.csv"
+    ).read_bytes()
+    ca = json.loads((out_rec / "manifest.json").read_text(encoding="utf-8"))[
+        "provenance"
+    ]["corporate_actions"]
+    assert any(a["kind"] == "record_only" and a["cmc_symbol"] == "ETH" for a in ca)
+    assert "factor" not in next(a for a in ca if a["kind"] == "record_only")
+
+
+def test_record_only_and_unknown_kind_validation(tmp_path: Path) -> None:
+    known = {"ETH", "BCH"}
+    empty_note = tmp_path / "empty_note.csv"
+    empty_note.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "ETH,record_only,2022-09-14,,,,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bs.SnapshotError, match="note must be non-empty"):
+        bs.load_corporate_actions(empty_note, known_symbols=known)
+
+    bad_kind = tmp_path / "bad_kind.csv"
+    bad_kind.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "BCH,split,2018-11-15,2018-11-17,2018-11-17,BCHABCUSDT,BCHSVUSDT,note\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bs.SnapshotError, match="spin_off' or 'record_only"):
+        bs.load_corporate_actions(bad_kind, known_symbols=known)

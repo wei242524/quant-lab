@@ -47,12 +47,14 @@ _CORPORATE_ACTIONS_HEADER = (
     "cmc_symbol",
     "kind",
     "last_pre_date",
+    "adjust_from_date",
     "reference_date",
     "kept_pair",
     "spun_off_pair",
     "note",
 )
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_KNOWN_QUOTES = ("USDT", "BUSD", "USDC", "TUSD", "BTC", "ETH", "BNB", "BKRW")
 
 
 class SnapshotError(Exception):
@@ -60,22 +62,38 @@ class SnapshotError(Exception):
 
 
 @dataclass(frozen=True)
-class SpinOffAction:
+class CorporateAction:
+    """One CSV row: ``spin_off`` (price-adjusting) or ``record_only`` (note only)."""
+
     cmc_symbol: str
     kind: str
     last_pre_date: str
+    adjust_from_date: str
     reference_date: str
     kept_pair: str
     spun_off_pair: str
     note: str
 
 
+# Backward-compatible alias used by older call sites / tests.
+SpinOffAction = CorporateAction
+
+
 @dataclass(frozen=True)
 class AppliedSpinOff:
-    action: SpinOffAction
+    action: CorporateAction
     kept_open: float
     spun_off_open: float
     factor: float
+    spun_off_quote: str
+
+
+@dataclass(frozen=True)
+class MixedBarRemoval:
+    code: str
+    cmc_symbol: str
+    date: str
+    reason: str = "corporate_action_mixed_bar"
 
 
 @dataclass(frozen=True)
@@ -334,15 +352,38 @@ def first_bar_date_for_pair(
     return min(in_month)
 
 
+def _require_valid_date(path: Path, line_no: int, label: str, value: str) -> str:
+    if not _DATE_RE.fullmatch(value):
+        raise SnapshotError(
+            f"{path}:{line_no}: {label} must be YYYY-MM-DD, got {value!r}"
+        )
+    try:
+        date_cls.fromisoformat(value)
+    except ValueError as exc:
+        raise SnapshotError(
+            f"{path}:{line_no}: {label} is not a valid date: {value!r}"
+        ) from exc
+    return value
+
+
+def quote_asset_from_pair(pair: str) -> str:
+    """Return the quote asset suffix of a Binance spot pair symbol."""
+    upper = pair.strip().upper()
+    for quote in _KNOWN_QUOTES:
+        if upper.endswith(quote) and len(upper) > len(quote):
+            return quote
+    raise SnapshotError(f"cannot infer quote asset from pair {pair!r}")
+
+
 def load_corporate_actions(
     path: Path,
     *,
     known_symbols: set[str],
-) -> list[SpinOffAction]:
+) -> list[CorporateAction]:
     """Load and validate corporate actions. Fail-closed on any invalid row."""
     if not path.is_file():
         raise SnapshotError(f"corporate actions file not found: {path}")
-    actions: list[SpinOffAction] = []
+    actions: list[CorporateAction] = []
     with path.open(encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         if reader.fieldnames is None:
@@ -356,46 +397,67 @@ def load_corporate_actions(
             cmc_symbol = (row.get("cmc_symbol") or "").strip().upper()
             kind = (row.get("kind") or "").strip()
             last_pre = (row.get("last_pre_date") or "").strip()
+            adjust_from = (row.get("adjust_from_date") or "").strip()
             reference = (row.get("reference_date") or "").strip()
             kept = (row.get("kept_pair") or "").strip().upper()
             spun = (row.get("spun_off_pair") or "").strip().upper()
-            note = row.get("note") or ""
+            note = (row.get("note") or "").strip()
             if cmc_symbol not in known_symbols:
                 raise SnapshotError(
                     f"{path}:{line_no}: unknown cmc_symbol {cmc_symbol!r}"
                 )
-            if kind != "spin_off":
+            if kind not in ("spin_off", "record_only"):
                 raise SnapshotError(
-                    f"{path}:{line_no}: kind must be 'spin_off', got {kind!r}"
+                    f"{path}:{line_no}: kind must be 'spin_off' or "
+                    f"'record_only', got {kind!r}"
                 )
-            for label, value in (
-                ("last_pre_date", last_pre),
-                ("reference_date", reference),
-            ):
-                if not _DATE_RE.fullmatch(value):
+            last_pre = _require_valid_date(path, line_no, "last_pre_date", last_pre)
+            if kind == "record_only":
+                if not note:
                     raise SnapshotError(
-                        f"{path}:{line_no}: {label} must be YYYY-MM-DD, got {value!r}"
+                        f"{path}:{line_no}: record_only note must be non-empty"
                     )
-                try:
-                    date_cls.fromisoformat(value)
-                except ValueError as exc:
+                if adjust_from or reference or kept or spun:
                     raise SnapshotError(
-                        f"{path}:{line_no}: {label} is not a valid date: {value!r}"
-                    ) from exc
-            if not (last_pre < reference):
+                        f"{path}:{line_no}: record_only rows must leave "
+                        "adjust_from_date, reference_date, kept_pair, "
+                        "spun_off_pair empty"
+                    )
+                actions.append(
+                    CorporateAction(
+                        cmc_symbol=cmc_symbol,
+                        kind=kind,
+                        last_pre_date=last_pre,
+                        adjust_from_date="",
+                        reference_date="",
+                        kept_pair="",
+                        spun_off_pair="",
+                        note=note,
+                    )
+                )
+                continue
+
+            adjust_from = _require_valid_date(
+                path, line_no, "adjust_from_date", adjust_from
+            )
+            reference = _require_valid_date(
+                path, line_no, "reference_date", reference
+            )
+            if not (last_pre < adjust_from <= reference):
                 raise SnapshotError(
-                    f"{path}:{line_no}: last_pre_date must be < reference_date "
-                    f"({last_pre} vs {reference})"
+                    f"{path}:{line_no}: require last_pre_date < adjust_from_date "
+                    f"<= reference_date ({last_pre} / {adjust_from} / {reference})"
                 )
             if not kept or not spun:
                 raise SnapshotError(
                     f"{path}:{line_no}: kept_pair and spun_off_pair must be non-empty"
                 )
             actions.append(
-                SpinOffAction(
+                CorporateAction(
                     cmc_symbol=cmc_symbol,
                     kind=kind,
                     last_pre_date=last_pre,
+                    adjust_from_date=adjust_from,
                     reference_date=reference,
                     kept_pair=kept,
                     spun_off_pair=spun,
@@ -406,12 +468,16 @@ def load_corporate_actions(
 
 
 def spin_off_factor(
-    action: SpinOffAction,
+    action: CorporateAction,
     *,
     pair_bars: dict[str, dict[str, RawBar]],
     first_bar_dates: dict[str, str | None],
 ) -> AppliedSpinOff:
     """Compute the forward spin-off factor from reference-date opens."""
+    if action.kind != "spin_off":
+        raise SnapshotError(
+            f"spin_off_factor requires kind=spin_off, got {action.kind!r}"
+        )
     ref = action.reference_date
     for pair in (action.kept_pair, action.spun_off_pair):
         if first_bar_dates.get(pair) == ref:
@@ -436,19 +502,20 @@ def spin_off_factor(
         kept_open=kept_open,
         spun_off_open=spun_open,
         factor=factor,
+        spun_off_quote=quote_asset_from_pair(action.spun_off_pair),
     )
 
 
 def apply_spin_off_to_rows(
     rows: list[BuiltRow],
     *,
-    reference_date: str,
+    adjust_from_date: str,
     factor: float,
 ) -> list[BuiltRow]:
-    """Multiply OHLC for rows dated >= reference_date; leave volume unchanged."""
+    """Multiply OHLC for rows dated >= adjust_from_date; leave volume unchanged."""
     out: list[BuiltRow] = []
     for row in rows:
-        if row.date >= reference_date:
+        if row.date >= adjust_from_date:
             out.append(
                 BuiltRow(
                     date=row.date,
@@ -464,6 +531,98 @@ def apply_spin_off_to_rows(
         else:
             out.append(row)
     return out
+
+
+def mixed_bar_dates(action: CorporateAction) -> list[str]:
+    """UTC dates strictly between last_pre_date and adjust_from_date."""
+    if action.kind != "spin_off":
+        return []
+    start = date_cls.fromisoformat(action.last_pre_date) + timedelta(days=1)
+    end = date_cls.fromisoformat(action.adjust_from_date)
+    out: list[str] = []
+    cur = start
+    while cur < end:
+        out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def _recompute_series_structure(series: CoinSeries) -> None:
+    """Refresh segments, gaps, and seams from ``series.rows`` in place."""
+    built = series.rows
+    if not built:
+        series.segments = []
+        series.gaps = []
+        series.seams = []
+        return
+    seams = _compute_seams(built)
+    segments: list[SourceSegment] = []
+    seg_start = 0
+    for i in range(1, len(built) + 1):
+        end_seg = i == len(built) or (
+            built[i].pair != built[seg_start].pair
+            or built[i].converted != built[seg_start].converted
+        )
+        if end_seg:
+            first = built[seg_start]
+            last = built[i - 1]
+            segments.append(
+                SourceSegment(
+                    pair=first.pair,
+                    converted=first.converted,
+                    first_date=first.date,
+                    last_date=last.date,
+                )
+            )
+            seg_start = i
+    first_d = date_cls.fromisoformat(built[0].date)
+    last_d = date_cls.fromisoformat(built[-1].date)
+    present = {r.date for r in built}
+    gaps: list[str] = []
+    cur = first_d
+    while cur <= last_d:
+        iso = cur.isoformat()
+        if iso not in present:
+            gaps.append(iso)
+        cur += timedelta(days=1)
+    series.segments = segments
+    series.gaps = gaps
+    series.seams = seams
+
+
+def remove_mixed_bars(
+    series: CoinSeries,
+    action: CorporateAction,
+) -> list[MixedBarRemoval]:
+    """Drop bars with last_pre < date < adjust_from; record provenance entries.
+
+    For the BCH 2018 action (adjust_from == 2018-11-17), refusing to remove an
+    already-present 2018-11-16 row preserves byte-identical output.
+    """
+    doomed = set(mixed_bar_dates(action))
+    if not doomed:
+        return []
+    present = {r.date for r in series.rows}
+    hit = sorted(d for d in doomed if d in present)
+    if (
+        action.cmc_symbol == "BCH"
+        and action.last_pre_date == "2018-11-15"
+        and action.adjust_from_date == "2018-11-17"
+        and hit
+    ):
+        raise SnapshotError(
+            "BCH 2018 spin_off mixed-bar removal would drop existing row(s) "
+            f"{hit}; refusing to change byte-identical behaviour "
+            "(2018-11-16 must already be absent as a listing-day exclusion)"
+        )
+    if not hit:
+        return []
+    series.rows = [r for r in series.rows if r.date not in doomed]
+    _recompute_series_structure(series)
+    return [
+        MixedBarRemoval(code=series.code, cmc_symbol=action.cmc_symbol, date=d)
+        for d in hit
+    ]
 
 
 def _compute_seams(built: list[BuiltRow]) -> list[Seam]:
@@ -772,9 +931,11 @@ def build_snapshot(
     for row in symbol_map:
         by_symbol.setdefault(row.cmc_symbol, []).append(row)
 
-    spin_offs = load_corporate_actions(
+    corporate_actions = load_corporate_actions(
         actions_path, known_symbols=known_symbols
     )
+    spin_offs = [a for a in corporate_actions if a.kind == "spin_off"]
+    record_only_actions = [a for a in corporate_actions if a.kind == "record_only"]
 
     needed_pairs: set[str] = {"BTCUSDT"}
     for _sym, rows in by_symbol.items():
@@ -842,24 +1003,26 @@ def build_snapshot(
         excluded_unique[key] for key in sorted(excluded_unique)
     ]
 
-    # Forward spin-off adjustments; seams use adjusted prices.
+    # Mixed-bar removals, then forward spin-off adjustments (seams on adjusted rows).
     applied_actions: list[AppliedSpinOff] = []
+    mixed_bar_removals: list[MixedBarRemoval] = []
     for action in spin_offs:
+        code = frame_code(action.cmc_symbol)
+        series = series_by_code.get(code)
+        if series is not None:
+            mixed_bar_removals.extend(remove_mixed_bars(series, action))
         applied = spin_off_factor(
             action,
             pair_bars=pair_bars,
             first_bar_dates=first_bar_dates,
         )
-        code = frame_code(action.cmc_symbol)
-        series = series_by_code.get(code)
         if series is not None:
-            adjusted_rows = apply_spin_off_to_rows(
+            series.rows = apply_spin_off_to_rows(
                 series.rows,
-                reference_date=action.reference_date,
+                adjust_from_date=action.adjust_from_date,
                 factor=applied.factor,
             )
-            series.rows = adjusted_rows
-            series.seams = _compute_seams(adjusted_rows)
+            _recompute_series_structure(series)
         applied_actions.append(applied)
 
     all_seams: list[Seam] = []
@@ -936,20 +1099,46 @@ def build_snapshot(
             },
             "seams": [_seam_to_dict(s) for s in all_seams],
             "excluded_first_bars": excluded_first_bars,
-            "corporate_actions": [
+            "corporate_action_mixed_bars": [
                 {
-                    "cmc_symbol": a.action.cmc_symbol,
-                    "kind": a.action.kind,
-                    "last_pre_date": a.action.last_pre_date,
-                    "reference_date": a.action.reference_date,
-                    "kept_pair": a.action.kept_pair,
-                    "spun_off_pair": a.action.spun_off_pair,
-                    "note": a.action.note,
-                    "kept_open": a.kept_open,
-                    "spun_off_open": a.spun_off_open,
-                    "factor": repr(a.factor),
+                    "code": m.code,
+                    "cmc_symbol": m.cmc_symbol,
+                    "date": m.date,
+                    "reason": m.reason,
                 }
-                for a in applied_actions
+                for m in mixed_bar_removals
+            ],
+            "corporate_actions": [
+                *[
+                    {
+                        "cmc_symbol": a.action.cmc_symbol,
+                        "kind": a.action.kind,
+                        "last_pre_date": a.action.last_pre_date,
+                        "adjust_from_date": a.action.adjust_from_date,
+                        "reference_date": a.action.reference_date,
+                        "kept_pair": a.action.kept_pair,
+                        "spun_off_pair": a.action.spun_off_pair,
+                        "spun_off_quote": a.spun_off_quote,
+                        "note": a.action.note,
+                        "kept_open": a.kept_open,
+                        "spun_off_open": a.spun_off_open,
+                        "factor": repr(a.factor),
+                    }
+                    for a in applied_actions
+                ],
+                *[
+                    {
+                        "cmc_symbol": a.cmc_symbol,
+                        "kind": a.kind,
+                        "last_pre_date": a.last_pre_date,
+                        "adjust_from_date": a.adjust_from_date,
+                        "reference_date": a.reference_date,
+                        "kept_pair": a.kept_pair,
+                        "spun_off_pair": a.spun_off_pair,
+                        "note": a.note,
+                    }
+                    for a in record_only_actions
+                ],
             ],
             "coins_with_no_data": coins_with_no_data,
         }
@@ -1042,7 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
         "--corporate-actions",
         type=Path,
         default=_DEFAULT_CORPORATE_ACTIONS,
-        help="Corporate actions CSV (spin-off forward adjustments)",
+        help="Corporate actions CSV (spin_off / record_only)",
     )
     args = parser.parse_args(argv)
     if args.command != "build":

@@ -765,6 +765,33 @@ def test_halts_labels_and_1h_listings_leave_1d_untouched(
     assert not (cache_root / "_listings" / "ETHUSDT.json").exists()
 
 
+def test_audit_prints_corporate_action_mixed_bars(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap = _clean_snapshot(tmp_path)
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["provenance"]["corporate_action_mixed_bars"] = [
+        {
+            "code": "BCH-USDT",
+            "cmc_symbol": "BCH",
+            "date": "2020-11-15",
+            "reason": "corporate_action_mixed_bar",
+        }
+    ]
+    (snap / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    cache = tmp_path / "empty_cache"
+    cache.mkdir()
+    assert (
+        sa.main(["audit", "--snapshot", str(snap), "--cache-dir", str(cache)]) == 0
+    )
+    out = capsys.readouterr().out
+    assert "--- corporate_action_mixed_bars ---" in out
+    assert "corporate_action_mixed_bar" in out
+    assert "2020-11-15" in out
+
+
 def test_halts_checksum_mismatch_exit_2(tmp_path: Path) -> None:
     cache_root = tmp_path / "binance_cache"
     btc_key = "data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2018-01.zip"
