@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -36,10 +37,45 @@ from lab.screening.policy import SCREENING, ScreeningPolicy
 BUILDER_NAME = "lab.research.binance_snapshot"
 _SNAPSHOT_DIR_PREFIX = "binance_1d_"
 _DEFAULT_SNAPSHOT_ROOT = Path.home() / ".vibe-trading" / "runs" / "_snapshots"
+_DEFAULT_CORPORATE_ACTIONS = (
+    Path(__file__).resolve().parents[2]
+    / "lab"
+    / "research"
+    / "binance_corporate_actions.csv"
+)
+_CORPORATE_ACTIONS_HEADER = (
+    "cmc_symbol",
+    "kind",
+    "last_pre_date",
+    "reference_date",
+    "kept_pair",
+    "spun_off_pair",
+    "note",
+)
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class SnapshotError(Exception):
     """Fail-closed snapshot build failure."""
+
+
+@dataclass(frozen=True)
+class SpinOffAction:
+    cmc_symbol: str
+    kind: str
+    last_pre_date: str
+    reference_date: str
+    kept_pair: str
+    spun_off_pair: str
+    note: str
+
+
+@dataclass(frozen=True)
+class AppliedSpinOff:
+    action: SpinOffAction
+    kept_open: float
+    spun_off_open: float
+    factor: float
 
 
 @dataclass(frozen=True)
@@ -298,6 +334,156 @@ def first_bar_date_for_pair(
     return min(in_month)
 
 
+def load_corporate_actions(
+    path: Path,
+    *,
+    known_symbols: set[str],
+) -> list[SpinOffAction]:
+    """Load and validate corporate actions. Fail-closed on any invalid row."""
+    if not path.is_file():
+        raise SnapshotError(f"corporate actions file not found: {path}")
+    actions: list[SpinOffAction] = []
+    with path.open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if reader.fieldnames is None:
+            raise SnapshotError(f"corporate actions file is empty: {path}")
+        if tuple(reader.fieldnames) != _CORPORATE_ACTIONS_HEADER:
+            raise SnapshotError(
+                f"corporate actions header must be exactly "
+                f"{list(_CORPORATE_ACTIONS_HEADER)}, got {list(reader.fieldnames)}"
+            )
+        for line_no, row in enumerate(reader, start=2):
+            cmc_symbol = (row.get("cmc_symbol") or "").strip().upper()
+            kind = (row.get("kind") or "").strip()
+            last_pre = (row.get("last_pre_date") or "").strip()
+            reference = (row.get("reference_date") or "").strip()
+            kept = (row.get("kept_pair") or "").strip().upper()
+            spun = (row.get("spun_off_pair") or "").strip().upper()
+            note = row.get("note") or ""
+            if cmc_symbol not in known_symbols:
+                raise SnapshotError(
+                    f"{path}:{line_no}: unknown cmc_symbol {cmc_symbol!r}"
+                )
+            if kind != "spin_off":
+                raise SnapshotError(
+                    f"{path}:{line_no}: kind must be 'spin_off', got {kind!r}"
+                )
+            for label, value in (
+                ("last_pre_date", last_pre),
+                ("reference_date", reference),
+            ):
+                if not _DATE_RE.fullmatch(value):
+                    raise SnapshotError(
+                        f"{path}:{line_no}: {label} must be YYYY-MM-DD, got {value!r}"
+                    )
+                try:
+                    date_cls.fromisoformat(value)
+                except ValueError as exc:
+                    raise SnapshotError(
+                        f"{path}:{line_no}: {label} is not a valid date: {value!r}"
+                    ) from exc
+            if not (last_pre < reference):
+                raise SnapshotError(
+                    f"{path}:{line_no}: last_pre_date must be < reference_date "
+                    f"({last_pre} vs {reference})"
+                )
+            if not kept or not spun:
+                raise SnapshotError(
+                    f"{path}:{line_no}: kept_pair and spun_off_pair must be non-empty"
+                )
+            actions.append(
+                SpinOffAction(
+                    cmc_symbol=cmc_symbol,
+                    kind=kind,
+                    last_pre_date=last_pre,
+                    reference_date=reference,
+                    kept_pair=kept,
+                    spun_off_pair=spun,
+                    note=note,
+                )
+            )
+    return actions
+
+
+def spin_off_factor(
+    action: SpinOffAction,
+    *,
+    pair_bars: dict[str, dict[str, RawBar]],
+    first_bar_dates: dict[str, str | None],
+) -> AppliedSpinOff:
+    """Compute the forward spin-off factor from reference-date opens."""
+    ref = action.reference_date
+    for pair in (action.kept_pair, action.spun_off_pair):
+        if first_bar_dates.get(pair) == ref:
+            raise SnapshotError(
+                f"spin_off {action.cmc_symbol}: {pair} first bar is on "
+                f"reference_date {ref}"
+            )
+        if pair_bars.get(pair, {}).get(ref) is None:
+            raise SnapshotError(
+                f"spin_off {action.cmc_symbol}: missing {pair} bar on "
+                f"reference_date {ref}"
+            )
+    kept_open = pair_bars[action.kept_pair][ref].open
+    spun_open = pair_bars[action.spun_off_pair][ref].open
+    if kept_open == 0:
+        raise SnapshotError(
+            f"spin_off {action.cmc_symbol}: kept_open is zero on {ref}"
+        )
+    factor = (kept_open + spun_open) / kept_open
+    return AppliedSpinOff(
+        action=action,
+        kept_open=kept_open,
+        spun_off_open=spun_open,
+        factor=factor,
+    )
+
+
+def apply_spin_off_to_rows(
+    rows: list[BuiltRow],
+    *,
+    reference_date: str,
+    factor: float,
+) -> list[BuiltRow]:
+    """Multiply OHLC for rows dated >= reference_date; leave volume unchanged."""
+    out: list[BuiltRow] = []
+    for row in rows:
+        if row.date >= reference_date:
+            out.append(
+                BuiltRow(
+                    date=row.date,
+                    open=row.open * factor,
+                    high=row.high * factor,
+                    low=row.low * factor,
+                    close=row.close * factor,
+                    volume=row.volume,
+                    pair=row.pair,
+                    converted=row.converted,
+                )
+            )
+        else:
+            out.append(row)
+    return out
+
+
+def _compute_seams(built: list[BuiltRow]) -> list[Seam]:
+    seams: list[Seam] = []
+    for prev, cur in zip(built, built[1:]):
+        if prev.pair != cur.pair:
+            ratio = cur.open / prev.close if prev.close != 0 else float("inf")
+            seams.append(
+                Seam(
+                    date=cur.date,
+                    previous_pair=prev.pair,
+                    new_pair=cur.pair,
+                    previous_close=prev.close,
+                    new_open=cur.open,
+                    ratio=ratio,
+                )
+            )
+    return seams
+
+
 def _candidate_rows_for_day(
     map_rows: list[SymbolMapRow], day: str
 ) -> list[SymbolMapRow]:
@@ -410,20 +596,7 @@ def _build_coin_series(
     if not built:
         return None
 
-    seams: list[Seam] = []
-    for prev, cur in zip(built, built[1:]):
-        if prev.pair != cur.pair:
-            ratio = cur.open / prev.close if prev.close != 0 else float("inf")
-            seams.append(
-                Seam(
-                    date=cur.date,
-                    previous_pair=prev.pair,
-                    new_pair=cur.pair,
-                    previous_close=prev.close,
-                    new_open=cur.open,
-                    ratio=ratio,
-                )
-            )
+    seams = _compute_seams(built)
 
     segments: list[SourceSegment] = []
     seg_start = 0
@@ -579,9 +752,11 @@ def build_snapshot(
     policy: ScreeningPolicy = SCREENING,
     universe_path: Path = _DEFAULT_UNIVERSE,
     symbol_map_path: Path = _DEFAULT_SYMBOL_MAP,
+    corporate_actions_path: Path | None = None,
     snapshot_root: Path = _DEFAULT_SNAPSHOT_ROOT,
 ) -> BuildResult:
     """Build a deterministic screening-zone Binance snapshot from the offline cache."""
+    actions_path = corporate_actions_path or _DEFAULT_CORPORATE_ACTIONS
     start_date, end_date, cutoff_utc = policy_dates(policy)
     target = output_dir or default_snapshot_dir(
         start_date, end_date, snapshot_root=snapshot_root
@@ -591,10 +766,15 @@ def build_snapshot(
     benchmark_ticker = policy.benchmark
 
     universe = load_universe(universe_path)
+    known_symbols = {sym for sym, _name, _rank in universe}
     symbol_map = load_symbol_map(symbol_map_path, universe_path=universe_path)
     by_symbol: dict[str, list[SymbolMapRow]] = {}
     for row in symbol_map:
         by_symbol.setdefault(row.cmc_symbol, []).append(row)
+
+    spin_offs = load_corporate_actions(
+        actions_path, known_symbols=known_symbols
+    )
 
     needed_pairs: set[str] = {"BTCUSDT"}
     for _sym, rows in by_symbol.items():
@@ -602,6 +782,9 @@ def build_snapshot(
             if row.status != "mapped" or not row.binance_base:
                 continue
             needed_pairs.update(_pair_quotes(row.binance_base.strip().upper()))
+    for action in spin_offs:
+        needed_pairs.add(action.kept_pair)
+        needed_pairs.add(action.spun_off_pair)
 
     pair_bars: dict[str, dict[str, RawBar]] = {}
     listing_fetched: dict[str, str] = {}
@@ -630,7 +813,6 @@ def build_snapshot(
 
     series_by_code: dict[str, CoinSeries] = {}
     coins_with_no_data: list[str] = []
-    all_seams: list[Seam] = []
     excluded_first_bars: list[dict[str, str]] = []
 
     for cmc_symbol, _name, _rank in universe:
@@ -650,7 +832,6 @@ def build_snapshot(
             coins_with_no_data.append(cmc_symbol)
             continue
         series_by_code[series.code] = series
-        all_seams.extend(series.seams)
 
     coins_with_no_data = sorted(coins_with_no_data)
     # Deduplicate exclusions (same pair/day can be seen once per coin path) and sort.
@@ -660,6 +841,30 @@ def build_snapshot(
     excluded_first_bars = [
         excluded_unique[key] for key in sorted(excluded_unique)
     ]
+
+    # Forward spin-off adjustments; seams use adjusted prices.
+    applied_actions: list[AppliedSpinOff] = []
+    for action in spin_offs:
+        applied = spin_off_factor(
+            action,
+            pair_bars=pair_bars,
+            first_bar_dates=first_bar_dates,
+        )
+        code = frame_code(action.cmc_symbol)
+        series = series_by_code.get(code)
+        if series is not None:
+            adjusted_rows = apply_spin_off_to_rows(
+                series.rows,
+                reference_date=action.reference_date,
+                factor=applied.factor,
+            )
+            series.rows = adjusted_rows
+            series.seams = _compute_seams(adjusted_rows)
+        applied_actions.append(applied)
+
+    all_seams: list[Seam] = []
+    for code in sorted(series_by_code):
+        all_seams.extend(series_by_code[code].seams)
 
     temp_dir = target.parent / f".{target.name}.{os.getpid()}.tmp"
     if temp_dir.exists():
@@ -731,6 +936,21 @@ def build_snapshot(
             },
             "seams": [_seam_to_dict(s) for s in all_seams],
             "excluded_first_bars": excluded_first_bars,
+            "corporate_actions": [
+                {
+                    "cmc_symbol": a.action.cmc_symbol,
+                    "kind": a.action.kind,
+                    "last_pre_date": a.action.last_pre_date,
+                    "reference_date": a.action.reference_date,
+                    "kept_pair": a.action.kept_pair,
+                    "spun_off_pair": a.action.spun_off_pair,
+                    "note": a.action.note,
+                    "kept_open": a.kept_open,
+                    "spun_off_open": a.spun_off_open,
+                    "factor": repr(a.factor),
+                }
+                for a in applied_actions
+            ],
             "coins_with_no_data": coins_with_no_data,
         }
 
@@ -818,6 +1038,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     build.add_argument("--universe", type=Path, default=_DEFAULT_UNIVERSE)
     build.add_argument("--symbol-map", type=Path, default=_DEFAULT_SYMBOL_MAP)
+    build.add_argument(
+        "--corporate-actions",
+        type=Path,
+        default=_DEFAULT_CORPORATE_ACTIONS,
+        help="Corporate actions CSV (spin-off forward adjustments)",
+    )
     args = parser.parse_args(argv)
     if args.command != "build":
         parser.error(f"unknown command {args.command!r}")
@@ -829,6 +1055,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
             universe_path=args.universe,
             symbol_map_path=args.symbol_map,
+            corporate_actions_path=args.corporate_actions,
         )
     except (SnapshotError, ba.ArchiveError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

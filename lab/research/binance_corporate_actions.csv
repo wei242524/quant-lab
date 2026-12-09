@@ -1,0 +1,2 @@
+cmc_symbol,kind,last_pre_date,reference_date,kept_pair,spun_off_pair,note
+BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,"Bitcoin Cash hard fork 2018-11-15: Binance halted BCC and credited holders with BCHABC and BCHSV. Forward adjustment uses first full-day opens on 2018-11-17 (2018-11-16 is the listing day of both new pairs). 1:1 credit per third-party report; Binance primary text not located. Sources: https://www.binance.com/uk-UA/amp/support/articles/360019790191 ; https://www.coinspeaker.com/binance-bitcoin-cash-abc-bitcoin-cash-sv/"

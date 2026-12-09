@@ -34,6 +34,9 @@ from urllib.request import Request, urlopen
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_CACHE = Path.home() / ".cache" / "quant-lab" / "binance"
 _DEFAULT_SYMBOL_MAP = _REPO_ROOT / "lab" / "research" / "binance_symbol_map.csv"
+_DEFAULT_CORPORATE_ACTIONS = (
+    _REPO_ROOT / "lab" / "research" / "binance_corporate_actions.csv"
+)
 
 _S3_LIST_BASE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 _DATA_BASE = "https://data.binance.vision"
@@ -504,6 +507,43 @@ def pairs_for_mapped_symbol_map(symbol_map_path: Path = _DEFAULT_SYMBOL_MAP) -> 
     return sorted(pairs)
 
 
+def pairs_from_corporate_actions(
+    corporate_actions_path: Path = _DEFAULT_CORPORATE_ACTIONS,
+) -> list[str]:
+    """Return kept_pair and spun_off_pair symbols from the corporate-actions file."""
+    if not corporate_actions_path.is_file():
+        return []
+    pairs: set[str] = set()
+    with corporate_actions_path.open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if reader.fieldnames is None:
+            raise ArchiveError(f"corporate actions file is empty: {corporate_actions_path}")
+        required = {"kept_pair", "spun_off_pair"}
+        if required - set(reader.fieldnames):
+            raise ArchiveError(
+                f"corporate actions missing columns {sorted(required)}: "
+                f"{corporate_actions_path}"
+            )
+        for row in reader:
+            kept = (row.get("kept_pair") or "").strip().upper()
+            spun = (row.get("spun_off_pair") or "").strip().upper()
+            if kept:
+                pairs.add(kept)
+            if spun:
+                pairs.add(spun)
+    return sorted(pairs)
+
+
+def pairs_for_archive_operations(
+    symbol_map_path: Path = _DEFAULT_SYMBOL_MAP,
+    corporate_actions_path: Path = _DEFAULT_CORPORATE_ACTIONS,
+) -> list[str]:
+    """Pairs for download / verify-offline: mapped coverage pairs plus corporate-action pairs."""
+    pairs = set(pairs_for_mapped_symbol_map(symbol_map_path))
+    pairs.update(pairs_from_corporate_actions(corporate_actions_path))
+    return sorted(pairs)
+
+
 @dataclass
 class DownloadSummary:
     pairs_listed: int
@@ -623,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
         default=_DEFAULT_SYMBOL_MAP,
         help="Symbol map CSV (mapped rows define pairs)",
     )
+    dl.add_argument(
+        "--corporate-actions",
+        type=Path,
+        default=_DEFAULT_CORPORATE_ACTIONS,
+        help="Corporate actions CSV (kept/spun-off pairs are also downloaded)",
+    )
 
     vo = sub.add_parser(
         "verify-offline",
@@ -637,11 +683,19 @@ def main(argv: list[str] | None = None) -> int:
         default=_DEFAULT_SYMBOL_MAP,
         help="Symbol map CSV (mapped rows define pairs)",
     )
+    vo.add_argument(
+        "--corporate-actions",
+        type=Path,
+        default=_DEFAULT_CORPORATE_ACTIONS,
+        help="Corporate actions CSV (kept/spun-off pairs are also verified)",
+    )
 
     args = parser.parse_args(argv)
 
     try:
-        pairs = pairs_for_mapped_symbol_map(args.symbol_map)
+        pairs = pairs_for_archive_operations(
+            args.symbol_map, args.corporate_actions
+        )
         if args.command == "download":
             summary = download_month_range(
                 from_month=args.from_month,

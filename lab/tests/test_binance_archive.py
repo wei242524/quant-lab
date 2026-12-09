@@ -193,7 +193,9 @@ def test_download_cli_checksum_mismatch_exit_2(
 
     monkeypatch.setattr(ba, "default_fetch_bytes", fetch)
     # Narrow pairs so BTCBTC empty listing is not required.
-    monkeypatch.setattr(ba, "pairs_for_mapped_symbol_map", lambda _p: ["BTCUSDT"])
+    monkeypatch.setattr(
+        ba, "pairs_for_archive_operations", lambda *_a, **_k: ["BTCUSDT"]
+    )
     map_path = _tiny_map(tmp_path / "map.csv")
     code = ba.main(
         [
@@ -219,7 +221,9 @@ def test_download_cli_network_error_via_urlopen_exit_2(
 
     monkeypatch.setattr(ba, "urlopen", counting_urlopen)
     monkeypatch.setattr(ba.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(ba, "pairs_for_mapped_symbol_map", lambda _p: ["BTCUSDT"])
+    monkeypatch.setattr(
+        ba, "pairs_for_archive_operations", lambda *_a, **_k: ["BTCUSDT"]
+    )
     map_path = _tiny_map(tmp_path / "map.csv")
     code = ba.main(
         [
@@ -426,9 +430,41 @@ def test_btctbtc_never_generated(tmp_path: Path) -> None:
     assert "USDTUSDT" not in real_pairs
 
 
+def test_corporate_action_pairs_in_archive_ops_not_coverage(tmp_path: Path) -> None:
+    actions = tmp_path / "actions.csv"
+    actions.write_text(
+        "cmc_symbol,kind,last_pre_date,reference_date,kept_pair,spun_off_pair,note\n"
+        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,note\n",
+        encoding="utf-8",
+    )
+    map_path = _tiny_map(tmp_path / "map.csv")
+    archive_pairs = ba.pairs_for_archive_operations(map_path, actions)
+    assert "BCHABCUSDT" in archive_pairs
+    assert "BCHSVUSDT" in archive_pairs
+
+    # Coverage pair generation stays on mapped bases only (no BCHSV).
+    from lab.research import binance_coverage as bc
+
+    rows = bc.load_symbol_map(bc._DEFAULT_SYMBOL_MAP)
+    coverage_pairs: set[str] = set()
+    for row in rows:
+        if row.status != "mapped" or not row.binance_base:
+            continue
+        base = row.binance_base.strip().upper()
+        for quote in bc._QUOTES:
+            coverage_pairs.add(f"{base}{quote}")
+    assert "BCHSVUSDT" not in coverage_pairs
+    assert "BCHABCUSDT" in coverage_pairs  # mapped BCHABC base
+
+
 def test_verify_offline_cli_exit_codes(tmp_path: Path) -> None:
     map_path = _tiny_map(tmp_path / "map.csv")
     cache = tmp_path / "cache"
+    empty_actions = tmp_path / "actions.csv"
+    empty_actions.write_text(
+        "cmc_symbol,kind,last_pre_date,reference_date,kept_pair,spun_off_pair,note\n",
+        encoding="utf-8",
+    )
     code_missing = ba.main(
         [
             "verify-offline",
@@ -440,6 +476,8 @@ def test_verify_offline_cli_exit_codes(tmp_path: Path) -> None:
             str(cache),
             "--symbol-map",
             str(map_path),
+            "--corporate-actions",
+            str(empty_actions),
         ]
     )
     assert code_missing == 2
@@ -460,6 +498,8 @@ def test_verify_offline_cli_exit_codes(tmp_path: Path) -> None:
             str(cache),
             "--symbol-map",
             str(map_path),
+            "--corporate-actions",
+            str(empty_actions),
         ]
     )
     assert code_ok == 0

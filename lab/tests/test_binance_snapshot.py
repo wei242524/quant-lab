@@ -128,6 +128,17 @@ def _block_archive_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ba, "default_fetch_bytes", _raise_fetch)
 
 
+@pytest.fixture(autouse=True)
+def _empty_corporate_actions_by_default(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Existing tests use small universes; default production actions require BCH."""
+    path = tmp_path_factory.mktemp("corp") / "corporate_actions.csv"
+    path.write_text(",".join(bs._CORPORATE_ACTIONS_HEADER) + "\n", encoding="utf-8")
+    monkeypatch.setattr(bs, "_DEFAULT_CORPORATE_ACTIONS", path)
+    return path
+
+
 def _seed_btcusdt(cache_dir: Path, days: list[tuple[int, int, int]], price: float = 100.0) -> None:
     lines = [
         _bar_line(day, o=price, h=price + 1, low=price - 1, c=price, quote_vol=1000.0)
@@ -953,5 +964,265 @@ def test_two_builds_still_byte_identical_with_exclusions(tmp_path: Path) -> None
         policy=policy,
         universe_path=universe,
         symbol_map_path=smap,
+    )
+    assert bs._dir_file_map(out1) == bs._dir_file_map(out2)
+
+
+def _write_spin_off_actions(path: Path) -> Path:
+    path.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,"
+        '"1:1 credit; test note"\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+def _seed_bch_spin_off_cache(cache: Path) -> None:
+    """BCC through 11-15; BCHABC+BCHSV from 11-16 (listing) with full days 11-17+."""
+    btc_keys = []
+    for y, m, group in [
+        (2018, 11, [(2018, 11, d) for d in range(14, 20)]),
+    ]:
+        lines = [
+            _bar_line(day, o=1.0, h=1.0, low=1.0, c=1.0, quote_vol=1.0) for day in group
+        ]
+        btc_keys.append(_write_month_zip(cache, "BTCUSDT", y, m, lines))
+    _save_listing(cache, "BTCUSDT", btc_keys, listed_before_range=True)
+
+    bcc_key = _write_month_zip(
+        cache,
+        "BCCUSDT",
+        2018,
+        11,
+        [
+            _bar_line(
+                (2018, 11, d),
+                o=400.0,
+                h=450.0,
+                low=390.0,
+                c=448.70,
+                quote_vol=10.0,
+            )
+            for d in (14, 15)
+        ],
+    )
+    # Listing day 16 + reference day 17+ for kept/spun
+    abc_key = _write_month_zip(
+        cache,
+        "BCHABCUSDT",
+        2018,
+        11,
+        [
+            _bar_line((2018, 11, 16), o=250.0, h=255.0, low=245.0, c=250.0, quote_vol=1.0),
+            _bar_line((2018, 11, 17), o=261.95, h=270.0, low=260.0, c=265.0, quote_vol=5.0),
+            _bar_line((2018, 11, 18), o=266.0, h=280.0, low=265.0, c=275.0, quote_vol=6.0),
+            _bar_line((2018, 11, 19), o=275.0, h=285.0, low=270.0, c=280.0, quote_vol=7.0),
+        ],
+    )
+    sv_key = _write_month_zip(
+        cache,
+        "BCHSVUSDT",
+        2018,
+        11,
+        [
+            _bar_line((2018, 11, 16), o=120.0, h=125.0, low=115.0, c=120.0, quote_vol=1.0),
+            _bar_line((2018, 11, 17), o=132.54, h=140.0, low=130.0, c=135.0, quote_vol=2.0),
+            _bar_line((2018, 11, 18), o=136.0, h=145.0, low=135.0, c=140.0, quote_vol=2.0),
+            _bar_line((2018, 11, 19), o=140.0, h=150.0, low=138.0, c=145.0, quote_vol=2.0),
+        ],
+    )
+    for pair, keys, before in [
+        ("BCCUSDT", [bcc_key], True),
+        ("BCCBTC", [], False),
+        ("BCHABCUSDT", [abc_key], False),
+        ("BCHABCBTC", [], False),
+        ("BCHUSDT", [], False),
+        ("BCHBTC", [], False),
+        ("BCHSVUSDT", [sv_key], False),
+    ]:
+        _save_listing(cache, pair, keys, listed_before_range=before)
+
+
+def _bch_spin_off_inputs(tmp_path: Path) -> tuple[Path, Path, Path, ScreeningPolicy]:
+    universe = _write_universe(
+        tmp_path / "u.csv",
+        [(1, "Bitcoin", "BTC"), (4, "Bitcoin Cash", "BCH")],
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        [
+            "1,BTC,Bitcoin,BTC,,,mapped,ok",
+            "4,BCH,Bitcoin Cash,BCC,,2018-11-15,mapped,ok",
+            "4,BCH,Bitcoin Cash,BCHABC,2018-11-16,,mapped,ok",
+        ],
+    )
+    actions = _write_spin_off_actions(tmp_path / "actions.csv")
+    policy = ScreeningPolicy(
+        default_start_date="2018-11-14",
+        end_date="2018-11-19",
+        cutoff_utc=datetime(2023, 1, 1),
+        benchmark="BTC-USDT",
+        interval="1D",
+    )
+    return universe, smap, actions, policy
+
+
+def test_spin_off_factor_scales_only_from_reference_date(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _seed_bch_spin_off_cache(cache)
+    universe, smap, actions, policy = _bch_spin_off_inputs(tmp_path)
+
+    out_adj = tmp_path / "adj"
+    out_raw = tmp_path / "raw"
+    empty = tmp_path / "empty_actions.csv"
+    empty.write_text(",".join(bs._CORPORATE_ACTIONS_HEADER) + "\n", encoding="utf-8")
+
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out_adj,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=actions,
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out_raw,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=empty,
+    )
+
+    factor = (261.95 + 132.54) / 261.95
+    adj_lines = (out_adj / "frames" / "BCH-USDT.csv").read_text(encoding="utf-8").splitlines()
+    raw_lines = (out_raw / "frames" / "BCH-USDT.csv").read_text(encoding="utf-8").splitlines()
+    adj = {ln.split(",")[0]: ln.split(",") for ln in adj_lines[1:] if ln}
+    raw = {ln.split(",")[0]: ln.split(",") for ln in raw_lines[1:] if ln}
+
+    # Pre-reference rows byte-identical (including 2018-11-15)
+    assert adj["2018-11-14"] == raw["2018-11-14"]
+    assert adj["2018-11-15"] == raw["2018-11-15"]
+    # 11-16 is listing day of BCHABC -> excluded from both
+    assert "2018-11-16" not in adj and "2018-11-16" not in raw
+
+    for day in ("2018-11-17", "2018-11-18", "2018-11-19"):
+        for i in range(1, 5):  # open,high,low,close
+            assert float(adj[day][i]) == pytest.approx(float(raw[day][i]) * factor)
+        assert adj[day][5] == raw[day][5]  # volume untouched
+
+    manifest = json.loads((out_adj / "manifest.json").read_text(encoding="utf-8"))
+    ca = manifest["provenance"]["corporate_actions"]
+    assert len(ca) == 1
+    assert ca[0]["factor"] == repr(factor)
+    assert ca[0]["kept_open"] == 261.95
+    assert ca[0]["spun_off_open"] == 132.54
+
+
+def test_spin_off_preserves_daily_returns_after_reference(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _seed_bch_spin_off_cache(cache)
+    universe, smap, actions, policy = _bch_spin_off_inputs(tmp_path)
+    out_adj = tmp_path / "adj"
+    out_raw = tmp_path / "raw"
+    empty = tmp_path / "empty_actions.csv"
+    empty.write_text(",".join(bs._CORPORATE_ACTIONS_HEADER) + "\n", encoding="utf-8")
+
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out_adj,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=actions,
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out_raw,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=empty,
+    )
+
+    def closes(path: Path) -> dict[str, float]:
+        rows = (path / "frames" / "BCH-USDT.csv").read_text(encoding="utf-8").splitlines()
+        return {ln.split(",")[0]: float(ln.split(",")[4]) for ln in rows[1:] if ln}
+
+    adj_c = closes(out_adj)
+    raw_c = closes(out_raw)
+    post = sorted(d for d in adj_c if d >= "2018-11-17")
+    for a, b in zip(post, post[1:]):
+        r_adj = adj_c[b] / adj_c[a] - 1.0
+        r_raw = raw_c[b] / raw_c[a] - 1.0
+        assert r_adj == pytest.approx(r_raw)
+
+
+def test_spin_off_missing_or_first_bar_reference_errors(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _seed_bch_spin_off_cache(cache)
+    universe, smap, _actions, policy = _bch_spin_off_inputs(tmp_path)
+
+    # Reference equals first bar (listing day) for kept pair.
+    bad_ref = tmp_path / "bad_ref.csv"
+    bad_ref.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "BCH,spin_off,2018-11-15,2018-11-16,BCHABCUSDT,BCHSVUSDT,note\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bs.SnapshotError, match="first bar"):
+        bs.build_snapshot(
+            cache_dir=cache,
+            output_dir=tmp_path / "snap1",
+            policy=policy,
+            universe_path=universe,
+            symbol_map_path=smap,
+            corporate_actions_path=bad_ref,
+        )
+
+    # Missing spun-off bar on reference_date
+    missing = tmp_path / "missing.csv"
+    missing.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,MISSINGUSDT,note\n",
+        encoding="utf-8",
+    )
+    _save_listing(cache, "MISSINGUSDT", [], listed_before_range=False)
+    with pytest.raises(bs.SnapshotError, match="missing MISSINGUSDT"):
+        bs.build_snapshot(
+            cache_dir=cache,
+            output_dir=tmp_path / "snap2",
+            policy=policy,
+            universe_path=universe,
+            symbol_map_path=smap,
+            corporate_actions_path=missing,
+        )
+
+
+def test_spin_off_two_builds_byte_identical(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _seed_bch_spin_off_cache(cache)
+    universe, smap, actions, policy = _bch_spin_off_inputs(tmp_path)
+    out1 = tmp_path / "s1"
+    out2 = tmp_path / "s2"
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out1,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=actions,
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out2,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+        corporate_actions_path=actions,
     )
     assert bs._dir_file_map(out1) == bs._dir_file_map(out2)
