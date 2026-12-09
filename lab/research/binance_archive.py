@@ -239,6 +239,14 @@ def month_from_zip_key(key: str) -> str | None:
     return f"{match.group(2)}-{match.group(3)}"
 
 
+def interval_from_zip_key(key: str) -> str | None:
+    """Return the interval token from a monthly kline zip key, or None."""
+    match = _MONTH_IN_KEY_RE.search(Path(key).name)
+    if not match:
+        return None
+    return match.group(1)
+
+
 def filter_keys_to_month_range(
     keys: Iterable[str],
     from_month: str,
@@ -319,6 +327,13 @@ def list_monthly_zip_keys(
         if cache_dir is None:
             raise ArchiveError("offline listing requires cache_dir")
         listing = load_pair_listing(cache_dir, pair)
+        for key in listing.keys:
+            key_interval = interval_from_zip_key(key)
+            if key_interval != interval_norm:
+                raise ArchiveError(
+                    f"offline listing for {pair}: key {key!r} interval "
+                    f"{key_interval!r} != requested {interval_norm!r}"
+                )
         return filter_keys_to_month_range(listing.keys, start, end)
 
     fetch = fetch_bytes or default_fetch_bytes

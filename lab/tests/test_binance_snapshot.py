@@ -1461,7 +1461,10 @@ def test_duplicate_utc_day_in_zip_errors(tmp_path: Path) -> None:
     zip_path = cache / Path(key).name
     with pytest.raises(bs.SnapshotError, match="duplicate UTC day 2018-01-01"):
         bs._parse_kline_zip(
-            zip_path, cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc)
+            zip_path,
+            cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            start_date="2018-01-01",
+            end_date="2018-01-05",
         )
 
 
@@ -1525,3 +1528,225 @@ def test_seam_includes_previous_date(tmp_path: Path) -> None:
         if s["previous_pair"] == "OLDUSDT" and s["date"] == "2018-01-03"
     )
     assert mseam["previous_date"] == "2018-01-02"
+
+
+def test_load_pair_bars_duplicate_day_across_zips_errors(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    day = (2018, 1, 15)
+    line = _bar_line(day, o=1.0, h=1.0, low=1.0, c=1.0, quote_vol=1.0)
+    key_a = _write_month_zip(cache, "BTCUSDT", 2018, 1, [line])
+    payload = (cache / Path(key_a).name).read_bytes()
+    alt_name = "BTCUSDT-extra-1d-2018-01.zip"
+    (cache / alt_name).write_bytes(payload)
+    ba.checksum_path_for_zip(cache / alt_name).write_text(
+        f"{hashlib.sha256(payload).hexdigest()}  {alt_name}\n", encoding="utf-8"
+    )
+    key_b = f"data/spot/monthly/klines/BTCUSDT/1d/{alt_name}"
+    ba.save_pair_listing(
+        cache,
+        "BTCUSDT",
+        [key_a, key_b],
+        fetched_at_utc="2020-01-02T03:04:05Z",
+    )
+    with pytest.raises(bs.SnapshotError, match="duplicate UTC day"):
+        bs.load_pair_bars_offline(
+            "BTCUSDT",
+            cache_dir=cache,
+            from_month="2018-01",
+            to_month="2018-01",
+            cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            start_date="2018-01-01",
+            end_date="2018-01-31",
+        )
+
+
+def test_load_pair_bars_month_mismatch_errors(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    # January zip contains a February bar.
+    line = _bar_line((2018, 2, 1), o=1.0, h=1.0, low=1.0, c=1.0, quote_vol=1.0)
+    key = _write_month_zip(cache, "AAAUSDT", 2018, 1, [line])
+    _save_listing(cache, "AAAUSDT", [key], listed_before_range=False)
+    with pytest.raises(bs.SnapshotError, match="does not match zip month"):
+        bs.load_pair_bars_offline(
+            "AAAUSDT",
+            cache_dir=cache,
+            from_month="2018-01",
+            to_month="2018-01",
+            cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            start_date="2018-01-01",
+            end_date="2018-02-28",
+        )
+
+
+def test_parse_kline_zip_rejects_bad_times_and_multi_csv(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    # open not at 00:00 UTC
+    ot = _ms(2018, 1, 1, hour=1)
+    ct = ot + 86_400_000 - 1
+    line = f"{ot},1,1,1,1,1.0,{ct},1.0,10,0.5,0.5,0"
+    key = _write_month_zip(cache, "AAAUSDT", 2018, 1, [line])
+    zip_path = cache / Path(key).name
+    with pytest.raises(bs.SnapshotError, match="00:00 UTC"):
+        bs._parse_kline_zip(
+            zip_path,
+            cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            start_date="2018-01-01",
+            end_date="2018-01-05",
+        )
+
+    # multiple CSVs
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("a.csv", line + "\n")
+        zf.writestr("b.csv", line + "\n")
+    multi = cache / "multi.zip"
+    multi.write_bytes(buf.getvalue())
+    with pytest.raises(bs.SnapshotError, match="multiple CSV"):
+        bs._parse_kline_zip(
+            multi,
+            cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            start_date="2018-01-01",
+            end_date="2018-01-05",
+        )
+
+
+def test_offline_listing_wrong_interval_errors(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    ba.save_pair_listing(
+        cache,
+        "AAAUSDT",
+        ["data/spot/monthly/klines/AAAUSDT/1h/AAAUSDT-1h-2018-01.zip"],
+        fetched_at_utc="2020-01-02T03:04:05Z",
+    )
+    with pytest.raises(ba.ArchiveError, match="interval"):
+        ba.list_monthly_zip_keys(
+            "AAAUSDT",
+            from_month="2018-01",
+            to_month="2018-01",
+            cache_dir=cache,
+            offline=True,
+            interval="1d",
+        )
+
+
+def test_btcusdt_listing_day_inside_range_errors(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    lines = [
+        _bar_line(day, o=10.0, h=11.0, low=9.0, c=10.0, quote_vol=1.0) for day in days
+    ]
+    key = _write_month_zip(cache, "BTCUSDT", 2018, 1, lines)
+    _save_listing(cache, "BTCUSDT", [key], listed_before_range=False)
+    universe = _write_universe(tmp_path / "u.csv", [(1, "Bitcoin", "BTC")])
+    smap = _write_map(tmp_path / "m.csv", ["1,BTC,Bitcoin,BTC,,,mapped,ok"])
+    with pytest.raises(bs.SnapshotError, match="BTCUSDT first"):
+        bs.build_snapshot(
+            cache_dir=cache,
+            output_dir=out,
+            policy=policy,
+            universe_path=universe,
+            symbol_map_path=smap,
+        )
+
+
+def test_spin_off_rejects_non_stable_quote(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    _seed_bch_spin_off_cache(cache)
+    universe, smap, _actions, policy = _bch_spin_off_inputs(tmp_path)
+    bad = tmp_path / "bad.csv"
+    bad.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVBTC,note\n",
+        encoding="utf-8",
+    )
+    # Provide a BCHSVBTC bar so missing-bar does not fire first.
+    svbtc = _write_month_zip(
+        cache,
+        "BCHSVBTC",
+        2018,
+        11,
+        [
+            _bar_line((2018, 11, 16), o=0.1, h=0.1, low=0.1, c=0.1, quote_vol=1.0),
+            _bar_line((2018, 11, 17), o=0.2, h=0.2, low=0.2, c=0.2, quote_vol=1.0),
+        ],
+    )
+    _save_listing(cache, "BCHSVBTC", [svbtc], listed_before_range=False)
+    with pytest.raises(bs.SnapshotError, match="USD stablecoins"):
+        bs.build_snapshot(
+            cache_dir=cache,
+            output_dir=tmp_path / "snap",
+            policy=policy,
+            universe_path=universe,
+            symbol_map_path=smap,
+            corporate_actions_path=bad,
+        )
+
+
+def test_manifest_source_pairs_and_terminal_last_dates(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = ScreeningPolicy(
+        default_start_date="2018-01-01",
+        end_date="2018-01-10",
+        cutoff_utc=datetime(2023, 1, 1),
+        benchmark="BTC-USDT",
+        interval="1D",
+    )
+    btc_days = [(2018, 1, d) for d in range(1, 11)]
+    _seed_btcusdt(cache, btc_days, price=10.0)
+    # PPT-like coin that ends early.
+    ppt_days = [(2018, 1, d) for d in range(1, 5)]
+    ppt = _write_month_zip(
+        cache,
+        "PPTBTC",
+        2018,
+        1,
+        [
+            _bar_line(day, o=0.1, h=0.1, low=0.1, c=0.1, quote_vol=1.0)
+            for day in ppt_days
+        ],
+    )
+    _save_listing(cache, "PPTBTC", [ppt], listed_before_range=True)
+    _save_listing(cache, "PPTUSDT", [], listed_before_range=False)
+    universe = _write_universe(
+        tmp_path / "u.csv",
+        [(1, "Bitcoin", "BTC"), (2, "Populous", "PPT")],
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        [
+            "1,BTC,Bitcoin,BTC,,,mapped,ok",
+            "2,PPT,Populous,PPT,,,mapped,ok",
+        ],
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    prov = manifest["provenance"]
+    assert "python_version" not in prov
+    assert "pandas_version" not in prov
+    assert "listing_fetched_at_utc" not in prov
+    assert "BTCUSDT" in prov["source_pairs"]
+    assert "PPTBTC" in prov["source_pairs"]
+    assert prov["terminal_last_dates"]["PPT-USDT"] == "2018-01-04"
+
+
+def test_spin_off_rows_must_be_ascending_reference_date(tmp_path: Path) -> None:
+    path = tmp_path / "out_of_order.csv"
+    path.write_text(
+        ",".join(bs._CORPORATE_ACTIONS_HEADER)
+        + "\n"
+        "AAA,spin_off,2020-11-17,2020-11-19,AAAUSDT,AAA2USDT,second\n"
+        "AAA,spin_off,2020-11-14,2020-11-16,AAAUSDT,AAA1USDT,first\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bs.SnapshotError, match="ascending reference_date"):
+        bs.load_corporate_actions(path, known_symbols={"AAA"})

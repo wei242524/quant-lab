@@ -88,6 +88,43 @@ def _write_benchmark(path: Path, rows: list[tuple[str, float, float]]) -> bytes:
     return raw
 
 
+def _tiny_btc_maps(tmp_path: Path) -> tuple[Path, Path]:
+    universe = tmp_path / "universe.csv"
+    universe.write_text("rank,name,symbol,note\n1,Bitcoin,BTC,\n", encoding="utf-8")
+    smap = tmp_path / "symbol_map.csv"
+    smap.write_text(
+        "cmc_rank,cmc_symbol,coin_name,binance_base,valid_from,valid_to,status,note\n"
+        "1,BTC,Bitcoin,BTC,,,mapped,ok\n",
+        encoding="utf-8",
+    )
+    return universe, smap
+
+
+def _seed_btc_cache_matching_frame(
+    cache_dir: Path,
+    frame_rows: list[tuple[str, float, float, float, float, float]],
+) -> None:
+    """Write BTCUSDT zip/listing matching frame OHLC; omit gap days."""
+    by_month: dict[tuple[int, int], list[str]] = {}
+    for d, o, h, low, c, _v in frame_rows:
+        y, m, day = (int(x) for x in d.split("-"))
+        ot = _ms(y, m, day)
+        ct = ot + 86_400_000 - 1
+        line = f"{ot},{o},{h},{low},{c},1.0,{ct},100.0,10,0.5,0.5,0"
+        by_month.setdefault((y, m), []).append(line)
+    keys: list[str] = []
+    for (y, m), lines in sorted(by_month.items()):
+        keys.append(_write_month_zip(cache_dir, "BTCUSDT", y, m, lines))
+    prior = _write_month_zip(
+        cache_dir,
+        "BTCUSDT",
+        2017,
+        12,
+        [_bar_line(2017, 12, 1)],
+    )
+    _save_listing(cache_dir, "BTCUSDT", [prior, *keys])
+
+
 def _clean_snapshot(tmp_path: Path) -> Path:
     snap = tmp_path / "snap"
     frames_dir = snap / "frames"
@@ -118,6 +155,7 @@ def _clean_snapshot(tmp_path: Path) -> Path:
             "sha256": hashlib.sha256(bench).hexdigest(),
         },
         "provenance": {
+            "source_pairs": ["BTCUSDT"],
             "source_segments": {
                 "BTC-USDT": [
                     {
@@ -131,13 +169,34 @@ def _clean_snapshot(tmp_path: Path) -> Path:
             "gaps": {"BTC-USDT": ["2018-01-04"]},
             "seams": [],
             "excluded_first_bars": [],
+            "corporate_action_mixed_bars": [],
             "corporate_actions": [],
+            "terminal_last_dates": {},
+            "coins_with_no_data": [],
         },
     }
     (snap / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return snap
+
+
+def _hard_check(
+    snap: Path,
+    tmp_path: Path,
+    *,
+    cache: Path | None = None,
+) -> list[sa.Violation]:
+    universe, smap = _tiny_btc_maps(tmp_path)
+    cache_dir = cache if cache is not None else (tmp_path / "empty_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return sa.hard_check_snapshot(
+        snap,
+        policy=_policy(),
+        cache_dir=cache_dir,
+        symbol_map_path=smap,
+        universe_path=universe,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -164,7 +223,7 @@ def test_hard_check_ohlc_order(tmp_path: Path) -> None:
     manifest["frames"]["BTC-USDT"]["sha256"] = hashlib.sha256(raw).hexdigest()
     manifest["frames"]["BTC-USDT"]["rows"] = 1
     (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    violations = sa.hard_check_snapshot(snap, policy=_policy())
+    violations = _hard_check(snap, tmp_path)
     assert any("high < max" in v.message for v in violations)
 
 
@@ -184,7 +243,7 @@ def test_hard_check_non_positive_and_nan(tmp_path: Path) -> None:
     manifest["frames"]["BTC-USDT"]["sha256"] = hashlib.sha256(raw).hexdigest()
     manifest["frames"]["BTC-USDT"]["rows"] = 3
     (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    violations = sa.hard_check_snapshot(snap, policy=_policy())
+    violations = _hard_check(snap, tmp_path)
     msgs = " ".join(v.message for v in violations)
     assert "open not finite/>0" in msgs
     assert "volume not finite/>=0" in msgs
@@ -205,7 +264,7 @@ def test_hard_check_duplicate_and_out_of_range_date(tmp_path: Path) -> None:
     manifest["frames"]["BTC-USDT"]["sha256"] = hashlib.sha256(raw).hexdigest()
     manifest["frames"]["BTC-USDT"]["rows"] = 3
     (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    violations = sa.hard_check_snapshot(snap, policy=_policy())
+    violations = _hard_check(snap, tmp_path)
     msgs = " ".join(f"{v.where}:{v.message}" for v in violations)
     assert "duplicate dates" in msgs
     assert "out of policy range" in msgs
@@ -217,20 +276,33 @@ def test_hard_check_sha256_and_row_count(tmp_path: Path) -> None:
     manifest["frames"]["BTC-USDT"]["sha256"] = "0" * 64
     manifest["frames"]["BTC-USDT"]["rows"] = 999
     (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    violations = sa.hard_check_snapshot(snap, policy=_policy())
+    violations = _hard_check(snap, tmp_path)
     assert any("sha256 mismatch" in v.message for v in violations)
     assert any("row count mismatch" in v.message for v in violations)
 
 
 def test_clean_snapshot_audit_exit_0(tmp_path: Path) -> None:
     snap = _clean_snapshot(tmp_path)
-    cache = tmp_path / "empty_cache"
-    cache.mkdir()
-    code = sa.main(
-        ["audit", "--snapshot", str(snap), "--cache-dir", str(cache)]
+    frame_rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.5, 100.0),
+        ("2018-01-02", 10.5, 12.0, 10.0, 11.0, 110.0),
+        ("2018-01-03", 11.0, 11.5, 10.5, 11.2, 120.0),
+        ("2018-01-05", 11.2, 13.0, 11.0, 12.0, 130.0),
+    ]
+    cache = tmp_path / "cache"
+    _seed_btc_cache_matching_frame(cache, frame_rows)
+    universe, smap = _tiny_btc_maps(tmp_path)
+    # run_audit uses production symbol map; call hard_check with tiny maps.
+    assert (
+        sa.hard_check_snapshot(
+            snap,
+            policy=_policy(),
+            cache_dir=cache,
+            symbol_map_path=smap,
+            universe_path=universe,
+        )
+        == []
     )
-    assert code == 0
-    assert sa.hard_check_snapshot(snap, policy=_policy()) == []
 
 
 def test_top_returns_ordering_pairs_and_across_gap(tmp_path: Path) -> None:
@@ -379,12 +451,30 @@ def test_early_ended_pairs(tmp_path: Path) -> None:
 
 def test_audit_never_calls_network(tmp_path: Path) -> None:
     snap = _clean_snapshot(tmp_path)
-    # Autouse fixture already makes fetch raise; audit must still succeed.
-    # Point early-ended at an empty cache so soft report stays offline-local.
-    cache = tmp_path / "empty_cache"
-    cache.mkdir()
+    # Autouse fixture already makes fetch raise; audit must still succeed offline.
+    frame_rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.5, 100.0),
+        ("2018-01-02", 10.5, 12.0, 10.0, 11.0, 110.0),
+        ("2018-01-03", 11.0, 11.5, 10.5, 11.2, 120.0),
+        ("2018-01-05", 11.2, 13.0, 11.0, 12.0, 130.0),
+    ]
+    cache = tmp_path / "cache"
+    _seed_btc_cache_matching_frame(cache, frame_rows)
+    universe, smap = _tiny_btc_maps(tmp_path)
     assert (
-        sa.main(["audit", "--snapshot", str(snap), "--cache-dir", str(cache)])
+        sa.main(
+            [
+                "audit",
+                "--snapshot",
+                str(snap),
+                "--cache-dir",
+                str(cache),
+                "--symbol-map",
+                str(smap),
+                "--universe",
+                str(universe),
+            ]
+        )
         == 0
     )
 
@@ -544,13 +634,11 @@ def test_cross_check_diff_math_flagging_and_no_mapping(tmp_path: Path) -> None:
     )
     assert code == 0
 
-    # Unit-level compare for BCH skip
-    snap_c = {"2018-01-01": 10.0, "2018-01-02": 10.0, "2018-01-03": 20.0}
+    # Factor-adjusted spin-off day: snap close/factor matches OKX.
+    snap_c = {"2018-01-01": 10.0, "2018-01-02": 10.0, "2018-01-03": 10.0}
     okx_c = {"2018-01-01": 10.0, "2018-01-02": 10.0, "2018-01-03": 10.0}
-    overlap, med, mx, flagged = sa.compare_code_closes(
-        snap_c, okx_c, skip_from="2018-01-03"
-    )
-    assert overlap == 2
+    overlap, med, mx, flagged = sa.compare_code_closes(snap_c, okx_c)
+    assert overlap == 3
     assert mx == pytest.approx(0.0)
     assert flagged == []
 
@@ -765,57 +853,76 @@ def test_halts_labels_and_1h_listings_leave_1d_untouched(
     assert not (cache_root / "_listings" / "ETHUSDT.json").exists()
 
 
-def test_hard_check_large_seam_requires_matching_corporate_action(
+def test_hard_check_large_jump_requires_matching_corporate_action(
     tmp_path: Path,
 ) -> None:
     snap = _clean_snapshot(tmp_path)
+    # Replace BTC frame with a large open jump across a pair change.
+    rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.0, 1.0),
+        ("2018-01-02", 8.0, 9.0, 7.0, 8.0, 1.0),  # open/prev_close = 0.8
+    ]
+    raw = _write_frame(snap / "frames" / "BTC-USDT.csv", rows)
+    bench = _write_benchmark(
+        snap / "benchmark_prices.csv",
+        [(d, o, c) for d, o, _h, _l, c, _v in rows],
+    )
     manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
-    manifest["provenance"]["source_segments"]["COIN-USDT"] = [
+    manifest["frames"]["BTC-USDT"] = {
+        "path": "frames/BTC-USDT.csv",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "rows": 2,
+    }
+    manifest["benchmark_input"]["sha256"] = hashlib.sha256(bench).hexdigest()
+    manifest["provenance"]["source_segments"]["BTC-USDT"] = [
         {
-            "pair": "OLDUSDT",
+            "pair": "BTCUSDT",
             "converted": False,
             "first_date": "2018-01-01",
+            "last_date": "2018-01-01",
+        },
+        {
+            "pair": "BTCBTC",
+            "converted": True,
+            "first_date": "2018-01-02",
             "last_date": "2018-01-02",
         },
-        {
-            "pair": "NEWUSDT",
-            "converted": False,
-            "first_date": "2018-01-03",
-            "last_date": "2018-01-05",
-        },
     ]
-    large_seam = {
-        "date": "2018-01-03",
-        "previous_date": "2018-01-02",
-        "previous_pair": "OLDUSDT",
-        "new_pair": "NEWUSDT",
-        "previous_close": 1.0,
-        "new_open": 0.8,
-        "ratio": 0.8,
-    }
-    manifest["provenance"]["seams"] = [large_seam]
-    (snap / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    violations = sa.hard_check_snapshot(snap, policy=_policy())
-    assert any(v.where.startswith("seam:2018-01-03:") for v in violations)
-
-    manifest["provenance"]["corporate_actions"] = [
+    manifest["provenance"]["gaps"] = {"BTC-USDT": []}
+    manifest["provenance"]["seams"] = [
         {
-            "cmc_symbol": "COIN",
-            "kind": "record_only",
-            "last_pre_date": "2018-01-02",
-            "reference_date": "",
-            "kept_pair": "",
-            "spun_off_pair": "",
-            "note": "documented seam",
+            "date": "2018-01-02",
+            "previous_date": "2018-01-01",
+            "previous_pair": "BTCUSDT",
+            "new_pair": "BTCBTC",
+            "previous_close": 10.0,
+            "new_open": 8.0,
+            "ratio": 0.8,
         }
     ]
     (snap / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    assert sa.hard_check_snapshot(snap, policy=_policy()) == []
+    violations = _hard_check(snap, tmp_path)
+    assert any(v.where.startswith("jump:BTC-USDT:") for v in violations)
 
+    manifest["provenance"]["corporate_actions"] = [
+        {
+            "cmc_symbol": "BTC",
+            "kind": "record_only",
+            "last_pre_date": "2018-01-01",
+            "reference_date": "",
+            "kept_pair": "",
+            "spun_off_pair": "",
+            "note": "documented jump",
+        }
+    ]
+    (snap / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    # Jump matched; other cache/recompute issues may remain — jump must be gone.
+    violations2 = _hard_check(snap, tmp_path)
+    assert not any(v.where.startswith("jump:BTC-USDT:") for v in violations2)
 
 def test_audit_prints_corporate_action_mixed_bars(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -833,10 +940,30 @@ def test_audit_prints_corporate_action_mixed_bars(
     (snap / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    cache = tmp_path / "empty_cache"
-    cache.mkdir()
+    frame_rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.5, 100.0),
+        ("2018-01-02", 10.5, 12.0, 10.0, 11.0, 110.0),
+        ("2018-01-03", 11.0, 11.5, 10.5, 11.2, 120.0),
+        ("2018-01-05", 11.2, 13.0, 11.0, 12.0, 130.0),
+    ]
+    cache = tmp_path / "cache"
+    _seed_btc_cache_matching_frame(cache, frame_rows)
+    universe, smap = _tiny_btc_maps(tmp_path)
     assert (
-        sa.main(["audit", "--snapshot", str(snap), "--cache-dir", str(cache)]) == 0
+        sa.main(
+            [
+                "audit",
+                "--snapshot",
+                str(snap),
+                "--cache-dir",
+                str(cache),
+                "--symbol-map",
+                str(smap),
+                "--universe",
+                str(universe),
+            ]
+        )
+        == 0
     )
     out = capsys.readouterr().out
     assert "--- corporate_action_mixed_bars ---" in out
@@ -867,3 +994,333 @@ def test_halts_checksum_mismatch_exit_2(tmp_path: Path) -> None:
         fetch_bytes=fetch,
     )
     assert code == 2
+
+
+def test_hard_check_missing_provenance_fail_closed(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    del manifest["provenance"]["seams"]
+    (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    violations = _hard_check(snap, tmp_path)
+    assert any("missing seams" in v.message for v in violations)
+
+
+def test_hard_check_non_numeric_seam_ratio_fail_closed(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["provenance"]["seams"] = [
+        {
+            "date": "2018-01-02",
+            "previous_date": "2018-01-01",
+            "previous_pair": "BTCUSDT",
+            "new_pair": "BTCUSDT",
+            "previous_close": 10.0,
+            "new_open": 10.0,
+            "ratio": "not-a-number",
+        }
+    ]
+    (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    violations = _hard_check(snap, tmp_path)
+    assert any("ratio not numeric" in v.message for v in violations)
+
+
+def test_hard_check_unexplained_gap(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    frame_rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.5, 100.0),
+        ("2018-01-02", 10.5, 12.0, 10.0, 11.0, 110.0),
+        ("2018-01-03", 11.0, 11.5, 10.5, 11.2, 120.0),
+        ("2018-01-05", 11.2, 13.0, 11.0, 12.0, 130.0),
+    ]
+    cache = tmp_path / "cache"
+    # Include the gap day in cache so the gap is unexplained.
+    _seed_btc_cache_matching_frame(
+        cache,
+        frame_rows
+        + [("2018-01-04", 11.1, 11.2, 11.0, 11.15, 1.0)],
+    )
+    violations = _hard_check(snap, tmp_path, cache=cache)
+    assert any("unexplained gap" in v.message for v in violations)
+
+
+def test_hard_check_close_recompute_mismatch(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    frame_rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.5, 100.0),
+        ("2018-01-02", 10.5, 12.0, 10.0, 11.0, 110.0),
+        ("2018-01-03", 11.0, 11.5, 10.5, 11.2, 120.0),
+        ("2018-01-05", 11.2, 13.0, 11.0, 12.0, 130.0),
+    ]
+    cache = tmp_path / "cache"
+    # Cache close differs on 2018-01-02.
+    altered = list(frame_rows)
+    altered[1] = ("2018-01-02", 10.5, 12.0, 10.0, 99.0, 110.0)
+    _seed_btc_cache_matching_frame(cache, altered)
+    violations = _hard_check(snap, tmp_path, cache=cache)
+    assert any("close mismatch" in v.message for v in violations)
+
+
+def test_hard_check_benchmark_non_positive(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    bad = _write_benchmark(
+        snap / "benchmark_prices.csv",
+        [("2018-01-01", 0.0, 10.5)],
+    )
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["benchmark_input"]["sha256"] = hashlib.sha256(bad).hexdigest()
+    (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    violations = _hard_check(snap, tmp_path)
+    assert any("open not finite/>0" in v.message for v in violations)
+
+
+def test_hard_check_empty_frame(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    raw = _write_frame(snap / "frames" / "BTC-USDT.csv", [])
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["frames"]["BTC-USDT"]["sha256"] = hashlib.sha256(raw).hexdigest()
+    manifest["frames"]["BTC-USDT"]["rows"] = 0
+    (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    violations = _hard_check(snap, tmp_path)
+    assert any(v.message == "empty frame" for v in violations)
+
+
+def test_hard_check_invalid_calendar_date(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    text = "date,open,high,low,close,volume\n2018-02-30,10.0,11.0,9.0,10.0,1.0\n"
+    raw = text.encode("utf-8")
+    (snap / "frames" / "BTC-USDT.csv").write_bytes(raw)
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["frames"]["BTC-USDT"]["sha256"] = hashlib.sha256(raw).hexdigest()
+    manifest["frames"]["BTC-USDT"]["rows"] = 1
+    (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    violations = _hard_check(snap, tmp_path)
+    assert any("invalid calendar date" in v.message for v in violations)
+
+
+def test_cross_check_divides_out_spin_off_factor(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.0, 1.0),
+        ("2018-01-02", 20.0, 21.0, 19.0, 20.0, 1.0),  # adjusted by factor 2
+    ]
+    raw = _write_frame(snap / "frames" / "BTC-USDT.csv", rows)
+    bench = _write_benchmark(
+        snap / "benchmark_prices.csv",
+        [(d, o, c) for d, o, _h, _l, c, _v in rows],
+    )
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["frames"]["BTC-USDT"] = {
+        "path": "frames/BTC-USDT.csv",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "rows": 2,
+    }
+    manifest["benchmark_input"]["sha256"] = hashlib.sha256(bench).hexdigest()
+    manifest["provenance"]["corporate_actions"] = [
+        {
+            "cmc_symbol": "BTC",
+            "kind": "spin_off",
+            "last_pre_date": "2018-01-01",
+            "reference_date": "2018-01-02",
+            "kept_pair": "BTCUSDT",
+            "spun_off_pair": "FAKEUSDT",
+            "kept_open": 10.0,
+            "spun_off_open": 10.0,
+            "factor": "2.0",
+            "note": "test",
+        }
+    ]
+    manifest["provenance"]["source_segments"]["BTC-USDT"] = [
+        {
+            "pair": "BTCUSDT",
+            "converted": False,
+            "first_date": "2018-01-01",
+            "last_date": "2018-01-02",
+        }
+    ]
+    manifest["provenance"]["gaps"] = {"BTC-USDT": []}
+    (snap / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    instids = tmp_path / "okx_instids.csv"
+    instids.write_text(
+        "cmc_symbol,okx_inst_id,evidence\nBTC,BTC-USDT,test\n",
+        encoding="utf-8",
+    )
+
+    def fake_fetch(url: str) -> dict:  # noqa: ARG001
+        return {
+            "code": "0",
+            "data": [
+                ["1514851200000", "10", "11", "9", "10.0", "0", "0", "0", "1"],
+                ["1514764800000", "10", "11", "9", "10.0", "0", "0", "0", "1"],
+            ],
+        }
+
+    code = sa.run_cross_check(
+        snap,
+        policy=_policy(),
+        okx_instids_path=instids,
+        fetch_json=fake_fetch,
+        throttle=sa._OkxHistoryThrottle(sleeper=lambda _s: None),
+    )
+    assert code == 0
+
+
+def test_hard_check_factor_recompute_mismatch(tmp_path: Path) -> None:
+    snap = _clean_snapshot(tmp_path)
+    frame_rows = [
+        ("2018-01-01", 10.0, 11.0, 9.0, 10.0, 1.0),
+        ("2018-01-02", 20.0, 21.0, 19.0, 20.0, 1.0),
+    ]
+    raw = _write_frame(snap / "frames" / "BTC-USDT.csv", frame_rows)
+    bench = _write_benchmark(
+        snap / "benchmark_prices.csv",
+        [(d, o, c) for d, o, _h, _l, c, _v in frame_rows],
+    )
+    cache = tmp_path / "cache"
+    _seed_btc_cache_matching_frame(
+        cache,
+        [
+            ("2018-01-01", 10.0, 11.0, 9.0, 10.0, 1.0),
+            ("2018-01-02", 10.0, 11.0, 9.0, 10.0, 1.0),
+        ],
+    )
+    # Spun pair opens on reference day.
+    spun_line_ot = _ms(2018, 1, 2)
+    spun_line = (
+        f"{spun_line_ot},5.0,5.0,5.0,5.0,1.0,{spun_line_ot + 86400000 - 1},"
+        f"1.0,10,0.5,0.5,0"
+    )
+    spun_key = _write_month_zip(cache, "FAKEUSDT", 2018, 1, [spun_line])
+    prior = _write_month_zip(cache, "FAKEUSDT", 2017, 12, [_bar_line(2017, 12, 1)])
+    _save_listing(cache, "FAKEUSDT", [prior, spun_key])
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["frames"]["BTC-USDT"] = {
+        "path": "frames/BTC-USDT.csv",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "rows": 2,
+    }
+    manifest["benchmark_input"]["sha256"] = hashlib.sha256(bench).hexdigest()
+    manifest["provenance"]["gaps"] = {"BTC-USDT": []}
+    manifest["provenance"]["source_segments"]["BTC-USDT"] = [
+        {
+            "pair": "BTCUSDT",
+            "converted": False,
+            "first_date": "2018-01-01",
+            "last_date": "2018-01-02",
+        }
+    ]
+    manifest["provenance"]["source_pairs"] = ["BTCUSDT", "FAKEUSDT"]
+    manifest["provenance"]["corporate_actions"] = [
+        {
+            "cmc_symbol": "BTC",
+            "kind": "spin_off",
+            "last_pre_date": "2018-01-01",
+            "reference_date": "2018-01-02",
+            "kept_pair": "BTCUSDT",
+            "spun_off_pair": "FAKEUSDT",
+            "kept_open": 10.0,
+            "spun_off_open": 5.0,
+            "factor": "9.0",  # wrong; cache implies (10+5)/10 = 1.5
+            "note": "bad factor",
+        }
+    ]
+    (snap / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    violations = _hard_check(snap, tmp_path, cache=cache)
+    assert any("factor mismatch" in v.message for v in violations)
+
+
+def test_hard_check_two_spin_offs_uses_builder_float_order(tmp_path: Path) -> None:
+    """(raw*f1)*f2 must match audit; x*(f1*f2) differs for these floats."""
+    f1 = 1.505974422599733
+    f2 = 1.0994761846753565
+    builder_day2 = 0.1 * f1
+    builder_day3 = (0.1 * f1) * f2
+    assert builder_day3 != 0.1 * (f1 * f2)
+
+    snap = _clean_snapshot(tmp_path)
+    rows = [
+        ("2018-01-01", 0.1, 0.1, 0.1, 0.1, 1.0),
+        ("2018-01-02", builder_day2, builder_day2, builder_day2, builder_day2, 1.0),
+        ("2018-01-03", builder_day3, builder_day3, builder_day3, builder_day3, 1.0),
+    ]
+    raw = _write_frame(snap / "frames" / "BTC-USDT.csv", rows)
+    bench = _write_benchmark(
+        snap / "benchmark_prices.csv",
+        [(d, o, c) for d, o, _h, _l, c, _v in rows],
+    )
+    cache = tmp_path / "cache"
+    _seed_btc_cache_matching_frame(
+        cache,
+        [
+            ("2018-01-01", 0.1, 0.1, 0.1, 0.1, 1.0),
+            ("2018-01-02", 0.1, 0.1, 0.1, 0.1, 1.0),
+            ("2018-01-03", 0.1, 0.1, 0.1, 0.1, 1.0),
+        ],
+    )
+    for pair, open_v, day_tuple in [
+        ("SP1USDT", 0.0505974422599733, (2018, 1, 2)),
+        ("SP2USDT", 0.00994761846753565, (2018, 1, 3)),
+    ]:
+        y, m, d = day_tuple
+        ot = _ms(y, m, d)
+        line = (
+            f"{ot},{open_v},{open_v},{open_v},{open_v},1.0,"
+            f"{ot + 86400000 - 1},1.0,10,0.5,0.5,0"
+        )
+        key = _write_month_zip(cache, pair, 2018, 1, [line])
+        prior = _write_month_zip(cache, pair, 2017, 12, [_bar_line(2017, 12, 1)])
+        _save_listing(cache, pair, [prior, key])
+
+    actions = [
+        {
+            "cmc_symbol": "BTC",
+            "kind": "spin_off",
+            "last_pre_date": "2018-01-01",
+            "reference_date": "2018-01-02",
+            "kept_pair": "BTCUSDT",
+            "spun_off_pair": "SP1USDT",
+            "kept_open": 0.1,
+            "spun_off_open": 0.0505974422599733,
+            "factor": repr(f1),
+            "note": "first",
+        },
+        {
+            "cmc_symbol": "BTC",
+            "kind": "spin_off",
+            "last_pre_date": "2018-01-02",
+            "reference_date": "2018-01-03",
+            "kept_pair": "BTCUSDT",
+            "spun_off_pair": "SP2USDT",
+            "kept_open": 0.1,
+            "spun_off_open": 0.00994761846753565,
+            "factor": repr(f2),
+            "note": "second",
+        },
+    ]
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["frames"]["BTC-USDT"] = {
+        "path": "frames/BTC-USDT.csv",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "rows": 3,
+    }
+    manifest["benchmark_input"]["sha256"] = hashlib.sha256(bench).hexdigest()
+    manifest["provenance"]["gaps"] = {"BTC-USDT": []}
+    manifest["provenance"]["source_pairs"] = ["BTCUSDT", "SP1USDT", "SP2USDT"]
+    manifest["provenance"]["source_segments"]["BTC-USDT"] = [
+        {
+            "pair": "BTCUSDT",
+            "converted": False,
+            "first_date": "2018-01-01",
+            "last_date": "2018-01-03",
+        }
+    ]
+    manifest["provenance"]["corporate_actions"] = actions
+    (snap / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    violations = _hard_check(snap, tmp_path, cache=cache)
+    close_msgs = [v.message for v in violations if "close mismatch" in v.message]
+    assert close_msgs == [], close_msgs
+    assert sa._apply_spin_off_factors(0.1, actions, "2018-01-03") == builder_day3
+    assert 0.1 * (f1 * f2) != builder_day3

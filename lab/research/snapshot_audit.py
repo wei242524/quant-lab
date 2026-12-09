@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import sys
 import time
 import zipfile
@@ -31,12 +32,38 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from lab.research import binance_archive as ba
+from lab.research.binance_coverage import (
+    _DEFAULT_SYMBOL_MAP,
+    _DEFAULT_UNIVERSE,
+    load_symbol_map,
+)
 from lab.research.binance_snapshot import (
     default_snapshot_dir,
-    load_pair_bars_offline,
+    frame_code,
     policy_dates,
 )
 from lab.screening.policy import SCREENING, ScreeningPolicy
+
+_PROVENANCE_LIST_KEYS = (
+    "seams",
+    "corporate_actions",
+    "corporate_action_mixed_bars",
+    "excluded_first_bars",
+)
+_PROVENANCE_DICT_KEYS = (
+    "gaps",
+    "source_segments",
+)
+_SEAM_REQUIRED_FIELDS = (
+    "date",
+    "previous_date",
+    "previous_pair",
+    "new_pair",
+    "previous_close",
+    "new_open",
+    "ratio",
+)
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # OKX V5 public market data (documented):
 # https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks
@@ -189,20 +216,283 @@ def load_frames(snapshot_dir: Path, manifest: dict) -> dict[str, LoadedFrame]:
     return out
 
 
+def _require_calendar_date(value: str, *, where: str) -> list[Violation]:
+    if not value or not _DATE_RE.fullmatch(value):
+        return [Violation(where, f"invalid date string: {value!r}")]
+    try:
+        date_cls.fromisoformat(value)
+    except ValueError:
+        return [Violation(where, f"invalid calendar date: {value!r}")]
+    return []
+
+
+def _require_finite_number(value: object, *, where: str, label: str) -> list[Violation]:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return [Violation(where, f"{label} not numeric: {value!r}")]
+    if not math.isfinite(number):
+        return [Violation(where, f"{label} not finite: {value!r}")]
+    return []
+
+
+def _validate_provenance_structure(provenance: object) -> list[Violation]:
+    violations: list[Violation] = []
+    if not isinstance(provenance, dict):
+        return [Violation("provenance", "must be an object")]
+    for key in _PROVENANCE_LIST_KEYS:
+        if key not in provenance:
+            violations.append(Violation("provenance", f"missing {key}"))
+            continue
+        if not isinstance(provenance[key], list):
+            violations.append(Violation("provenance", f"{key} must be a list"))
+    for key in _PROVENANCE_DICT_KEYS:
+        if key not in provenance:
+            violations.append(Violation("provenance", f"missing {key}"))
+            continue
+        if not isinstance(provenance[key], dict):
+            violations.append(Violation("provenance", f"{key} must be an object"))
+    if violations:
+        return violations
+
+    for i, seam in enumerate(provenance["seams"]):
+        where = f"provenance.seams[{i}]"
+        if not isinstance(seam, dict):
+            violations.append(Violation(where, "must be an object"))
+            continue
+        for field in _SEAM_REQUIRED_FIELDS:
+            if field not in seam:
+                violations.append(Violation(where, f"missing {field}"))
+        violations.extend(_require_calendar_date(str(seam.get("date") or ""), where=where))
+        violations.extend(
+            _require_calendar_date(str(seam.get("previous_date") or ""), where=where)
+        )
+        for label in ("previous_close", "new_open", "ratio"):
+            violations.extend(
+                _require_finite_number(seam.get(label), where=where, label=label)
+            )
+
+    for i, action in enumerate(provenance["corporate_actions"]):
+        where = f"provenance.corporate_actions[{i}]"
+        if not isinstance(action, dict):
+            violations.append(Violation(where, "must be an object"))
+            continue
+        if not (action.get("cmc_symbol") or "").strip():
+            violations.append(Violation(where, "missing cmc_symbol"))
+        kind = action.get("kind")
+        if kind not in ("spin_off", "record_only"):
+            violations.append(Violation(where, f"invalid kind: {kind!r}"))
+        violations.extend(
+            _require_calendar_date(str(action.get("last_pre_date") or ""), where=where)
+        )
+        if kind == "spin_off":
+            violations.extend(
+                _require_calendar_date(
+                    str(action.get("reference_date") or ""), where=where
+                )
+            )
+            violations.extend(
+                _require_finite_number(action.get("factor"), where=where, label="factor")
+            )
+            for label in ("kept_open", "spun_off_open"):
+                violations.extend(
+                    _require_finite_number(action.get(label), where=where, label=label)
+                )
+
+    for i, item in enumerate(provenance["corporate_action_mixed_bars"]):
+        where = f"provenance.corporate_action_mixed_bars[{i}]"
+        if not isinstance(item, dict):
+            violations.append(Violation(where, "must be an object"))
+            continue
+        violations.extend(
+            _require_calendar_date(str(item.get("date") or ""), where=where)
+        )
+
+    for i, item in enumerate(provenance["excluded_first_bars"]):
+        where = f"provenance.excluded_first_bars[{i}]"
+        if not isinstance(item, dict):
+            violations.append(Violation(where, "must be an object"))
+            continue
+        violations.extend(
+            _require_calendar_date(str(item.get("date") or ""), where=where)
+        )
+        if not (item.get("pair") or "").strip():
+            violations.append(Violation(where, "missing pair"))
+
+    gaps = provenance["gaps"]
+    for code, days in gaps.items():
+        where = f"provenance.gaps[{code}]"
+        if not isinstance(days, list):
+            violations.append(Violation(where, "must be a list"))
+            continue
+        for day in days:
+            violations.extend(_require_calendar_date(str(day), where=where))
+
+    segments = provenance["source_segments"]
+    for code, segs in segments.items():
+        where = f"provenance.source_segments[{code}]"
+        if not isinstance(segs, list):
+            violations.append(Violation(where, "must be a list"))
+            continue
+        for i, seg in enumerate(segs):
+            sw = f"{where}[{i}]"
+            if not isinstance(seg, dict):
+                violations.append(Violation(sw, "must be an object"))
+                continue
+            if not (seg.get("pair") or "").strip():
+                violations.append(Violation(sw, "missing pair"))
+            for label in ("first_date", "last_date"):
+                violations.extend(
+                    _require_calendar_date(str(seg.get(label) or ""), where=sw)
+                )
+            if "converted" in seg and not isinstance(seg.get("converted"), bool):
+                violations.append(Violation(sw, "converted must be a bool"))
+    return violations
+
+
+def _pair_for_day(segments: list[dict], day: str) -> str | None:
+    for seg in segments:
+        first = str(seg.get("first_date") or "")
+        last = str(seg.get("last_date") or "")
+        if first <= day <= last:
+            return str(seg.get("pair") or "") or None
+    return None
+
+
+def _adjacent_pairs(
+    segments: list[dict], day: str
+) -> tuple[str | None, str | None]:
+    prev_pair: str | None = None
+    next_pair: str | None = None
+    for seg in sorted(segments, key=lambda s: str(s.get("first_date") or "")):
+        last = str(seg.get("last_date") or "")
+        first = str(seg.get("first_date") or "")
+        pair = str(seg.get("pair") or "") or None
+        if last < day:
+            prev_pair = pair
+        if first > day and next_pair is None:
+            next_pair = pair
+    return prev_pair, next_pair
+
+
+def _spin_offs_for_code(actions: list[dict], code: str) -> list[dict]:
+    """Return spin_offs for ``code`` sorted by ascending reference_date."""
+    cmc = code.removesuffix("-USDT")
+    out: list[dict] = []
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        if (action.get("cmc_symbol") or "").upper() != cmc.upper():
+            continue
+        if action.get("kind") != "spin_off":
+            continue
+        out.append(action)
+    return sorted(out, key=lambda a: str(a.get("reference_date") or ""))
+
+
+def _apply_spin_off_factors(
+    value: float,
+    actions: list[dict],
+    day: str,
+) -> float:
+    """Multiply ``value`` by each applicable factor one at a time (builder order).
+
+    Factors are applied in ascending ``reference_date`` order, matching
+    ``apply_spin_off_to_rows`` called once per CSV spin_off row:
+    ``close = (raw * f1) * f2``.
+    """
+    out = value
+    for action in actions:
+        ref = str(action.get("reference_date") or "")
+        if ref and day >= ref:
+            out = out * float(action["factor"])
+    return out
+
+
+def _strip_spin_off_factors(
+    value: float,
+    actions: list[dict],
+    day: str,
+) -> float:
+    """Undo ``_apply_spin_off_factors`` by dividing one at a time in reverse order."""
+    out = value
+    for action in reversed(actions):
+        ref = str(action.get("reference_date") or "")
+        if ref and day >= ref:
+            out = out / float(action["factor"])
+    return out
+
+
+def _audit_parse_zip_ohlc(zip_path: Path) -> dict[str, tuple[float, float]]:
+    """Return date -> (open, close) using archive time helpers only."""
+    out: dict[str, tuple[float, float]] = {}
+    with zipfile.ZipFile(zip_path) as zf:
+        names = [n for n in zf.namelist() if n.endswith(".csv")]
+        if not names:
+            raise AuditError(f"no CSV inside {zip_path.name}")
+        with zf.open(names[0]) as raw:
+            text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+            reader = csv.reader(text)
+            for row in reader:
+                if not row or row[0].strip().lower() in ("open_time", "open time"):
+                    continue
+                if len(row) < 5:
+                    continue
+                unit = ba.detect_open_time_unit(row[0])
+                day = ba.open_time_to_utc_date(row[0], unit)
+                out[day] = (float(row[1]), float(row[4]))
+    return out
+
+
+def _audit_load_pair_ohlc(
+    pair: str,
+    *,
+    cache_dir: Path,
+    start_date: str,
+    end_date: str,
+) -> dict[str, tuple[float, float]]:
+    from_month, to_month = start_date[:7], end_date[:7]
+    try:
+        keys = ba.list_monthly_zip_keys(
+            pair,
+            from_month=from_month,
+            to_month=to_month,
+            cache_dir=cache_dir,
+            offline=True,
+        )
+    except ba.ArchiveError as exc:
+        raise AuditError(f"cache load failed for {pair}: {exc}") from exc
+    bars: dict[str, tuple[float, float]] = {}
+    for key in keys:
+        zip_path = ba.download_zip_verified(key, cache_dir, offline=True)
+        for day, ohlc in _audit_parse_zip_ohlc(zip_path).items():
+            if start_date <= day <= end_date:
+                bars[day] = ohlc
+    return bars
+
+
 def hard_check_snapshot(
     snapshot_dir: Path,
     *,
     policy: ScreeningPolicy = SCREENING,
+    cache_dir: Path | None = None,
+    symbol_map_path: Path = _DEFAULT_SYMBOL_MAP,
+    universe_path: Path = _DEFAULT_UNIVERSE,
 ) -> list[Violation]:
     """Return every hard-check violation (empty means pass)."""
-    start_date, end_date, _cutoff = policy_dates(policy)
+    start_date, end_date, cutoff_utc = policy_dates(policy)
+    cache = cache_dir if cache_dir is not None else ba.default_cache_dir()
     violations: list[Violation] = []
     try:
         manifest = load_manifest(snapshot_dir)
     except AuditError as exc:
         return [Violation("manifest", str(exc))]
 
-    # Frame sha256 / row counts / OHLC / dates
+    provenance = manifest.get("provenance")
+    violations.extend(_validate_provenance_structure(provenance))
+    if not isinstance(provenance, dict):
+        provenance = {}
+
     frames_meta = manifest.get("frames")
     if not isinstance(frames_meta, dict):
         violations.append(Violation("manifest", "frames must be an object"))
@@ -214,12 +504,123 @@ def hard_check_snapshot(
         violations.append(Violation("frames", str(exc)))
         frames = {}
 
+    # Expected mapped-coin frame set.
+    try:
+        map_rows = load_symbol_map(symbol_map_path, universe_path=universe_path)
+        expected_codes = sorted(
+            {
+                frame_code(row.cmc_symbol)
+                for row in map_rows
+                if row.status == "mapped" and row.binance_base
+            }
+        )
+        actual_codes = sorted(frames_meta)
+        if actual_codes != expected_codes:
+            violations.append(
+                Violation(
+                    "frames",
+                    f"frame code set {actual_codes!r} != mapped coins "
+                    f"{expected_codes!r}",
+                )
+            )
+    except (OSError, ValueError, TypeError) as exc:
+        violations.append(Violation("symbol_map", f"failed to load: {exc}"))
+
+    segments_by_code = provenance.get("source_segments") or {}
+    actions = provenance.get("corporate_actions") or []
+    mixed_bars = provenance.get("corporate_action_mixed_bars") or []
+    excluded = provenance.get("excluded_first_bars") or []
+    if not isinstance(segments_by_code, dict):
+        segments_by_code = {}
+    if not isinstance(actions, list):
+        actions = []
+    if not isinstance(mixed_bars, list):
+        mixed_bars = []
+    if not isinstance(excluded, list):
+        excluded = []
+
+    excluded_keys = {
+        (str(item.get("pair") or ""), str(item.get("date") or ""))
+        for item in excluded
+        if isinstance(item, dict)
+    }
+    mixed_keys = {
+        (str(item.get("code") or ""), str(item.get("date") or ""))
+        for item in mixed_bars
+        if isinstance(item, dict)
+    }
+
+    # Cache ohlc for pairs we need (source_pairs or segment pairs + BTCUSDT).
+    needed_pairs: set[str] = {"BTCUSDT"}
+    source_pairs = provenance.get("source_pairs")
+    if isinstance(source_pairs, list):
+        needed_pairs.update(str(p) for p in source_pairs if p)
+    for segs in segments_by_code.values():
+        if not isinstance(segs, list):
+            continue
+        for seg in segs:
+            if isinstance(seg, dict) and seg.get("pair"):
+                needed_pairs.add(str(seg["pair"]))
+    for action in actions:
+        if isinstance(action, dict) and action.get("kind") == "spin_off":
+            if action.get("kept_pair"):
+                needed_pairs.add(str(action["kept_pair"]))
+            if action.get("spun_off_pair"):
+                needed_pairs.add(str(action["spun_off_pair"]))
+
+    pair_ohlc: dict[str, dict[str, tuple[float, float]]] = {}
+    cache_error: str | None = None
+    try:
+        for pair in sorted(needed_pairs):
+            pair_ohlc[pair] = _audit_load_pair_ohlc(
+                pair,
+                cache_dir=cache,
+                start_date=start_date,
+                end_date=end_date,
+            )
+    except AuditError as exc:
+        cache_error = str(exc)
+        violations.append(Violation("cache", cache_error))
+
+    # Recompute spin-off factors from cache.
+    if cache_error is None:
+        for i, action in enumerate(actions):
+            if not isinstance(action, dict) or action.get("kind") != "spin_off":
+                continue
+            where = f"provenance.corporate_actions[{i}]"
+            kept = str(action.get("kept_pair") or "")
+            spun = str(action.get("spun_off_pair") or "")
+            ref = str(action.get("reference_date") or "")
+            kept_bar = pair_ohlc.get(kept, {}).get(ref)
+            spun_bar = pair_ohlc.get(spun, {}).get(ref)
+            if kept_bar is None or spun_bar is None:
+                violations.append(
+                    Violation(where, f"missing cache opens on {ref} for factor")
+                )
+                continue
+            recomputed = (kept_bar[0] + spun_bar[0]) / kept_bar[0]
+            try:
+                stated = float(action.get("factor"))
+            except (TypeError, ValueError):
+                continue
+            if recomputed != stated:
+                violations.append(
+                    Violation(
+                        where,
+                        f"factor mismatch: manifest={stated!r} "
+                        f"recomputed={recomputed!r}",
+                    )
+                )
+
     for code, entry in frames_meta.items():
         if not isinstance(entry, dict):
             violations.append(Violation(code, "invalid frame entry"))
             continue
         loaded = frames.get(code)
         if loaded is None:
+            continue
+        if not loaded.rows:
+            violations.append(Violation(code, "empty frame"))
             continue
         expected_sha = entry.get("sha256")
         actual_sha = _sha256(loaded.raw)
@@ -240,9 +641,14 @@ def hard_check_snapshot(
                 )
             )
 
+        segs = segments_by_code.get(code) or []
+        if not isinstance(segs, list):
+            segs = []
+        coin_actions = _spin_offs_for_code(actions, code)
         dates: list[str] = []
         for i, row in enumerate(loaded.rows):
             loc = f"{code}:{row.date or f'row{i}'}"
+            violations.extend(_require_calendar_date(row.date, where=loc))
             if not _finite_positive(row.open):
                 violations.append(Violation(loc, f"open not finite/>0: {row.open!r}"))
             if not _finite_positive(row.high):
@@ -277,9 +683,7 @@ def hard_check_snapshot(
                             f"open={row.open} close={row.close}",
                         )
                     )
-            if not row.date:
-                violations.append(Violation(loc, "empty date"))
-            else:
+            if row.date:
                 if row.date < start_date or row.date > end_date:
                     violations.append(
                         Violation(
@@ -290,13 +694,170 @@ def hard_check_snapshot(
                     )
                 dates.append(row.date)
 
+            # Independent close recomputation.
+            if cache_error is None and row.date and _DATE_RE.fullmatch(row.date):
+                pair = _pair_for_day(segs, row.date)
+                if not pair:
+                    violations.append(Violation(loc, "no source_segments pair"))
+                else:
+                    raw = pair_ohlc.get(pair, {}).get(row.date)
+                    if raw is None:
+                        violations.append(
+                            Violation(loc, f"missing cache bar for {pair}")
+                        )
+                    else:
+                        converted = bool(
+                            next(
+                                (
+                                    seg.get("converted")
+                                    for seg in segs
+                                    if isinstance(seg, dict)
+                                    and str(seg.get("first_date") or "")
+                                    <= row.date
+                                    <= str(seg.get("last_date") or "")
+                                ),
+                                False,
+                            )
+                        )
+                        if converted:
+                            btc = pair_ohlc.get("BTCUSDT", {}).get(row.date)
+                            if btc is None:
+                                violations.append(
+                                    Violation(loc, "missing BTCUSDT for conversion")
+                                )
+                            else:
+                                base_close = raw[1] * btc[1]
+                                expected = _apply_spin_off_factors(
+                                    base_close, coin_actions, row.date
+                                )
+                                if row.close != expected:
+                                    violations.append(
+                                        Violation(
+                                            loc,
+                                            f"close mismatch: frame={row.close!r} "
+                                            f"recomputed={expected!r}",
+                                        )
+                                    )
+                        else:
+                            expected = _apply_spin_off_factors(
+                                raw[1], coin_actions, row.date
+                            )
+                            if row.close != expected:
+                                violations.append(
+                                    Violation(
+                                        loc,
+                                        f"close mismatch: frame={row.close!r} "
+                                        f"recomputed={expected!r}",
+                                    )
+                                )
+
         if len(dates) != len(set(dates)):
             violations.append(Violation(code, "duplicate dates"))
         if dates != sorted(dates):
             violations.append(Violation(code, "dates not ascending"))
 
-    # Benchmark sha256 / row count
+        # Jump check from consecutive frame rows.
+        for prev, cur in zip(loaded.rows, loaded.rows[1:]):
+            if not prev.date or not cur.date:
+                continue
+            if _require_calendar_date(prev.date, where=code) or _require_calendar_date(
+                cur.date, where=code
+            ):
+                continue
+            prev_pair = _pair_for_day(segs, prev.date)
+            cur_pair = _pair_for_day(segs, cur.date)
+            gap_days = (
+                date_cls.fromisoformat(cur.date) - date_cls.fromisoformat(prev.date)
+            ).days
+            if gap_days <= 1 and prev_pair == cur_pair:
+                continue
+            if prev.close == 0 or not math.isfinite(prev.close):
+                violations.append(
+                    Violation(f"{code}:{cur.date}", "prev close not usable for jump")
+                )
+                continue
+            ratio = cur.open / prev.close
+            if abs(ratio - 1.0) <= _SEAM_RATIO_FLAG:
+                continue
+            matched = False
+            cmc = code.removesuffix("-USDT")
+            for action in actions:
+                if not isinstance(action, dict):
+                    continue
+                if (action.get("cmc_symbol") or "").upper() != cmc.upper():
+                    continue
+                last_pre = str(action.get("last_pre_date") or "")
+                if prev.date <= last_pre < cur.date:
+                    matched = True
+                    break
+            if not matched:
+                violations.append(
+                    Violation(
+                        f"jump:{code}:{prev.date}->{cur.date}",
+                        f"|ratio-1|={abs(ratio - 1.0)!r} exceeds {_SEAM_RATIO_FLAG} "
+                        f"without matching corporate_actions "
+                        f"(need prev_date<=last_pre_date<cur_date)",
+                    )
+                )
+
+        # Missing calendar days between first and last row.
+        if dates and cache_error is None:
+            first = date_cls.fromisoformat(dates[0])
+            last = date_cls.fromisoformat(dates[-1])
+            present = set(dates)
+            coin_pairs = {
+                str(seg.get("pair") or "")
+                for seg in segs
+                if isinstance(seg, dict) and seg.get("pair")
+            }
+            cur = first + timedelta(days=1)
+            while cur < last:
+                day = cur.isoformat()
+                if day not in present:
+                    explained = (code, day) in mixed_keys or any(
+                        (pair, day) in excluded_keys for pair in coin_pairs
+                    )
+                    if not explained:
+                        spanning = [
+                            str(seg.get("pair") or "")
+                            for seg in segs
+                            if isinstance(seg, dict)
+                            and str(seg.get("first_date") or "")
+                            <= day
+                            <= str(seg.get("last_date") or "")
+                            and seg.get("pair")
+                        ]
+                        if spanning:
+                            pairs_to_check = spanning
+                        else:
+                            prev_pair, next_pair = _adjacent_pairs(segs, day)
+                            pairs_to_check = [
+                                p for p in (prev_pair, next_pair) if p
+                            ]
+                        if not pairs_to_check:
+                            violations.append(
+                                Violation(
+                                    f"{code}:{day}",
+                                    "unexplained gap (no source pair)",
+                                )
+                            )
+                        elif any(
+                            day in pair_ohlc.get(pair, {})
+                            for pair in pairs_to_check
+                        ):
+                            violations.append(
+                                Violation(
+                                    f"{code}:{day}",
+                                    "unexplained gap: cache has bar for "
+                                    f"{pairs_to_check} without excluded/"
+                                    "mixed provenance",
+                                )
+                            )
+                cur += timedelta(days=1)
+
+    # Benchmark checks.
     bench_entry = manifest.get("benchmark_input")
+    btc_frame = frames.get("BTC-USDT")
     if isinstance(bench_entry, dict) and isinstance(bench_entry.get("path"), str):
         bpath = snapshot_dir / bench_entry["path"]
         if not bpath.is_file():
@@ -315,109 +876,64 @@ def hard_check_snapshot(
                         f"file={actual_sha!r}",
                     )
                 )
-            # Count data rows (exclude header).
-            lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
-            data_rows = max(0, len(lines) - 1)
-            if "rows" in bench_entry and bench_entry.get("rows") != data_rows:
-                violations.append(
-                    Violation(
-                        "benchmark",
-                        f"row count mismatch: manifest={bench_entry.get('rows')!r} "
-                        f"file={data_rows}",
-                    )
-                )
-            # Date range / uniqueness for benchmark
             reader = csv.DictReader(raw.decode("utf-8").splitlines())
             bdates: list[str] = []
+            bcloses: dict[str, float] = {}
             if reader.fieldnames and "date" in reader.fieldnames:
-                for row in reader:
+                for i, row in enumerate(reader, start=2):
+                    where = f"benchmark:line{i}"
                     d = (row.get("date") or "").strip()
-                    if not d:
-                        continue
-                    if d < start_date or d > end_date:
-                        violations.append(
-                            Violation(
-                                "benchmark",
-                                f"date out of policy range: {d}",
+                    violations.extend(_require_calendar_date(d, where=where))
+                    if d:
+                        if d < start_date or d > end_date:
+                            violations.append(
+                                Violation(
+                                    "benchmark",
+                                    f"date out of policy range: {d}",
+                                )
                             )
+                        bdates.append(d)
+                    try:
+                        open_v = float(row.get("open"))  # type: ignore[arg-type]
+                        close_v = float(row.get("close"))  # type: ignore[arg-type]
+                    except (TypeError, ValueError):
+                        violations.append(
+                            Violation(where, "open/close not numeric")
                         )
-                    bdates.append(d)
+                        continue
+                    if not _finite_positive(open_v):
+                        violations.append(
+                            Violation(where, f"open not finite/>0: {open_v!r}")
+                        )
+                    if not _finite_positive(close_v):
+                        violations.append(
+                            Violation(where, f"close not finite/>0: {close_v!r}")
+                        )
+                    if d:
+                        bcloses[d] = close_v
                 if len(bdates) != len(set(bdates)):
                     violations.append(Violation("benchmark", "duplicate dates"))
                 if bdates != sorted(bdates):
                     violations.append(Violation("benchmark", "dates not ascending"))
-
-    violations.extend(_hard_check_large_seams(manifest))
-    return violations
-
-
-def _cmc_for_seam_pairs(
-    previous_pair: str,
-    new_pair: str,
-    source_segments: dict,
-) -> str | None:
-    """Return cmc_symbol for a seam from source_segments pair membership."""
-    for code, segs in source_segments.items():
-        if not isinstance(segs, list):
-            continue
-        pairs = {
-            str(seg.get("pair") or "")
-            for seg in segs
-            if isinstance(seg, dict)
-        }
-        if previous_pair in pairs or new_pair in pairs:
-            return str(code).removesuffix("-USDT")
-    return None
-
-
-def _hard_check_large_seams(manifest: dict) -> list[Violation]:
-    """Flag |ratio-1| > 3% seams without a matching corporate_actions row."""
-    provenance = manifest.get("provenance") or {}
-    if not isinstance(provenance, dict):
-        return []
-    seams = provenance.get("seams") or []
-    actions = provenance.get("corporate_actions") or []
-    segments = provenance.get("source_segments") or {}
-    if not isinstance(seams, list) or not isinstance(actions, list):
-        return []
-    if not isinstance(segments, dict):
-        segments = {}
-
-    violations: list[Violation] = []
-    for seam in seams:
-        if not isinstance(seam, dict):
-            continue
-        try:
-            ratio = float(seam.get("ratio"))
-        except (TypeError, ValueError):
-            continue
-        if abs(ratio - 1.0) <= _SEAM_RATIO_FLAG:
-            continue
-        prev_date = seam.get("previous_date") or ""
-        seam_date = seam.get("date") or ""
-        prev_pair = str(seam.get("previous_pair") or "")
-        new_pair = str(seam.get("new_pair") or "")
-        cmc = _cmc_for_seam_pairs(prev_pair, new_pair, segments)
-        matched = False
-        if cmc and prev_date and seam_date:
-            for action in actions:
-                if not isinstance(action, dict):
-                    continue
-                if (action.get("cmc_symbol") or "").upper() != cmc.upper():
-                    continue
-                last_pre = action.get("last_pre_date") or ""
-                if prev_date <= last_pre < seam_date:
-                    matched = True
-                    break
-        if not matched:
-            violations.append(
-                Violation(
-                    f"seam:{seam_date}:{prev_pair}->{new_pair}",
-                    f"|ratio-1|={abs(ratio - 1.0)!r} exceeds {_SEAM_RATIO_FLAG} "
-                    f"without matching corporate_actions row "
-                    f"(need cmc={cmc!r} with previous_date<=last_pre_date<date)",
-                )
-            )
+            if btc_frame is not None:
+                frame_dates = [r.date for r in btc_frame.rows]
+                frame_closes = {r.date: r.close for r in btc_frame.rows}
+                if bdates != frame_dates:
+                    violations.append(
+                        Violation(
+                            "benchmark",
+                            "dates do not equal BTC-USDT frame dates",
+                        )
+                    )
+                for d, close_v in bcloses.items():
+                    if d in frame_closes and close_v != frame_closes[d]:
+                        violations.append(
+                            Violation(
+                                f"benchmark:{d}",
+                                f"close {close_v!r} != BTC-USDT frame "
+                                f"{frame_closes[d]!r}",
+                            )
+                        )
     return violations
 
 
@@ -484,19 +1000,17 @@ def pair_has_cached_bar_on(
     day: str,
     *,
     cache_dir: Path,
-    cutoff_utc: datetime,
+    cutoff_utc: datetime,  # noqa: ARG001 — kept for call-site compatibility
 ) -> bool:
     """Return True if ``pair`` has a daily bar on ``day`` in the offline cache."""
-    month = day[:7]
     try:
-        bars = load_pair_bars_offline(
+        bars = _audit_load_pair_ohlc(
             pair,
             cache_dir=cache_dir,
-            from_month=month,
-            to_month=month,
-            cutoff_utc=cutoff_utc,
+            start_date=day,
+            end_date=day,
         )
-    except ba.ArchiveError:
+    except (AuditError, ba.ArchiveError):
         return False
     return day in bars
 
@@ -604,8 +1118,16 @@ def run_audit(
     *,
     policy: ScreeningPolicy = SCREENING,
     cache_dir: Path | None = None,
+    symbol_map_path: Path = _DEFAULT_SYMBOL_MAP,
+    universe_path: Path = _DEFAULT_UNIVERSE,
 ) -> int:
-    violations = hard_check_snapshot(snapshot_dir, policy=policy)
+    violations = hard_check_snapshot(
+        snapshot_dir,
+        policy=policy,
+        cache_dir=cache_dir,
+        symbol_map_path=symbol_map_path,
+        universe_path=universe_path,
+    )
     try:
         manifest = load_manifest(snapshot_dir)
         frames = load_frames(snapshot_dir, manifest)
@@ -683,22 +1205,6 @@ def load_okx_instid_map(instids_path: Path) -> dict[str, str]:
 
 def code_to_cmc_symbol(code: str) -> str:
     return code.removesuffix("-USDT")
-
-
-def bch_skip_from_date(manifest: dict) -> str | None:
-    """Return BCH corporate-action reference_date if present."""
-    provenance = manifest.get("provenance") or {}
-    actions = provenance.get("corporate_actions") or []
-    if not isinstance(actions, list):
-        return None
-    for action in actions:
-        if not isinstance(action, dict):
-            continue
-        if (action.get("cmc_symbol") or "").upper() == "BCH":
-            ref = action.get("reference_date")
-            if isinstance(ref, str) and ref:
-                return ref
-    return None
 
 
 def default_okx_fetch_json(url: str) -> dict:
@@ -811,14 +1317,10 @@ def _median(values: list[float]) -> float:
 def compare_code_closes(
     snap_closes: dict[str, float],
     okx_closes: dict[str, float],
-    *,
-    skip_from: str | None = None,
 ) -> tuple[int, float | None, float | None, list[str]]:
     """Return overlap count, median |diff|, max |diff|, flagged days (>3%)."""
     diffs: list[tuple[str, float]] = []
     for day, snap_c in snap_closes.items():
-        if skip_from is not None and day >= skip_from:
-            continue
         okx_c = okx_closes.get(day)
         if okx_c is None or okx_c == 0 or not math.isfinite(okx_c):
             continue
@@ -857,12 +1359,10 @@ def run_cross_check(
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    bch_skip = bch_skip_from_date(manifest)
-    if bch_skip:
-        print(
-            f"Note: skipping BCH days >= {bch_skip} "
-            "(corporate-action adjusted prices)."
-        )
+    provenance = manifest.get("provenance") or {}
+    actions = provenance.get("corporate_actions") or []
+    if not isinstance(actions, list):
+        actions = []
 
     limiter = throttle if throttle is not None else _OkxHistoryThrottle()
     rows: list[CrossCheckRow] = []
@@ -909,14 +1409,17 @@ def run_cross_check(
                 continue
             okx_first = min(okx_closes)
             okx_last = max(okx_closes)
-            snap_closes = {r.date: r.close for r in frames[code].rows}
-            skip = bch_skip if cmc == "BCH" else None
-            overlap, med, mx, flagged = compare_code_closes(
-                snap_closes, okx_closes, skip_from=skip
-            )
-            note = ""
-            if skip:
-                note = f"BCH days>={skip} skipped"
+            coin_actions = _spin_offs_for_code(actions, code)
+            snap_closes = {
+                r.date: (
+                    _strip_spin_off_factors(r.close, coin_actions, r.date)
+                    if coin_actions
+                    else r.close
+                )
+                for r in frames[code].rows
+            }
+            overlap, med, mx, flagged = compare_code_closes(snap_closes, okx_closes)
+            note = "spin-off factor removed" if coin_actions else ""
             rows.append(
                 CrossCheckRow(
                     code=code,
@@ -1110,6 +1613,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Offline Binance archive cache (default: binance_archive default)",
     )
+    audit.add_argument(
+        "--symbol-map",
+        type=Path,
+        default=_DEFAULT_SYMBOL_MAP,
+        help="Binance symbol map CSV used for expected frame-code set",
+    )
+    audit.add_argument(
+        "--universe",
+        type=Path,
+        default=_DEFAULT_UNIVERSE,
+        help="CMC universe CSV paired with --symbol-map",
+    )
 
     cross = sub.add_parser(
         "cross-check",
@@ -1148,7 +1663,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "audit":
         try:
-            return run_audit(snapshot, cache_dir=args.cache_dir)
+            return run_audit(
+                snapshot,
+                cache_dir=args.cache_dir,
+                symbol_map_path=args.symbol_map,
+                universe_path=args.universe,
+            )
         except AuditError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

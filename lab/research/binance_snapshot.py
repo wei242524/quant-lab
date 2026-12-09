@@ -11,6 +11,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -54,6 +55,8 @@ _CORPORATE_ACTIONS_HEADER = (
 )
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _KNOWN_QUOTES = ("USDT", "BUSD", "USDC", "TUSD", "BTC", "ETH", "BNB", "BKRW")
+_USD_STABLE_QUOTES = frozenset({"USDT", "BUSD", "USDC", "TUSD"})
+_MS_PER_DAY = 86_400_000
 _CONVERTED_HIGH_LOW_NOTE = (
     "max/min of converted open and close; intraday range not observable"
 )
@@ -225,14 +228,24 @@ def _parse_kline_zip(
     zip_path: Path,
     *,
     cutoff_utc: datetime,
+    start_date: str,
+    end_date: str,
 ) -> dict[str, RawBar]:
-    """Parse a monthly kline zip into date -> RawBar; enforce ms and close cutoff."""
+    """Parse a monthly kline zip into date -> RawBar.
+
+    Cutoff is enforced only for bars whose UTC day falls inside
+    ``[start_date, end_date]``.
+    """
     cutoff = _cutoff_as_utc(cutoff_utc)
     bars: dict[str, RawBar] = {}
     with zipfile.ZipFile(zip_path) as zf:
         names = [n for n in zf.namelist() if n.endswith(".csv")]
         if not names:
             raise SnapshotError(f"no CSV inside {zip_path.name}")
+        if len(names) > 1:
+            raise SnapshotError(
+                f"multiple CSV files in {zip_path.name}: {names}"
+            )
         with zf.open(names[0]) as raw:
             text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
             reader = csv.reader(text)
@@ -245,11 +258,17 @@ def _parse_kline_zip(
                     raise SnapshotError(
                         f"kline row in {zip_path.name} has fewer than 8 columns"
                     )
-                unit = ba.detect_open_time_unit(row[0])
-                if unit != "ms":
+                open_unit = ba.detect_open_time_unit(row[0])
+                if open_unit != "ms":
                     raise SnapshotError(
                         f"open time not in milliseconds in {zip_path.name}: "
-                        f"detected {unit}"
+                        f"detected {open_unit}"
+                    )
+                close_unit = ba.detect_open_time_unit(row[6])
+                if close_unit != "ms":
+                    raise SnapshotError(
+                        f"close time not in milliseconds in {zip_path.name}: "
+                        f"detected {close_unit}"
                     )
                 try:
                     open_time_ms = int(float(row[0]))
@@ -263,13 +282,24 @@ def _parse_kline_zip(
                     raise SnapshotError(
                         f"invalid kline fields in {zip_path.name}: {exc}"
                     ) from exc
-                close_dt = _ms_to_utc_datetime(close_time_ms)
-                if close_dt >= cutoff:
+                if close_time_ms <= open_time_ms:
                     raise SnapshotError(
-                        f"close time {close_dt.isoformat()} is not before cutoff "
-                        f"{cutoff.isoformat()} in {zip_path.name}"
+                        f"close_time must be > open_time in {zip_path.name}: "
+                        f"{close_time_ms} <= {open_time_ms}"
+                    )
+                if open_time_ms % _MS_PER_DAY != 0:
+                    raise SnapshotError(
+                        f"open_time must be 00:00 UTC in {zip_path.name}: "
+                        f"{open_time_ms}"
                     )
                 day = ba.open_time_to_utc_date(open_time_ms, "ms")
+                if start_date <= day <= end_date:
+                    close_dt = _ms_to_utc_datetime(close_time_ms)
+                    if close_dt >= cutoff:
+                        raise SnapshotError(
+                            f"close time {close_dt.isoformat()} is not before "
+                            f"cutoff {cutoff.isoformat()} in {zip_path.name}"
+                        )
                 if day in bars:
                     raise SnapshotError(
                         f"duplicate UTC day {day} in {zip_path.name}"
@@ -308,6 +338,8 @@ def load_pair_bars_offline(
     from_month: str,
     to_month: str,
     cutoff_utc: datetime,
+    start_date: str,
+    end_date: str,
 ) -> dict[str, RawBar]:
     """Load and verify all offline monthly zips for ``pair`` in the month range."""
     keys = ba.list_monthly_zip_keys(
@@ -319,8 +351,23 @@ def load_pair_bars_offline(
     )
     bars: dict[str, RawBar] = {}
     for key in keys:
+        zip_month = ba.month_from_zip_key(key)
         zip_path = ba.download_zip_verified(key, cache_dir, offline=True)
-        for day, bar in _parse_kline_zip(zip_path, cutoff_utc=cutoff_utc).items():
+        for day, bar in _parse_kline_zip(
+            zip_path,
+            cutoff_utc=cutoff_utc,
+            start_date=start_date,
+            end_date=end_date,
+        ).items():
+            if zip_month is not None and day[:7] != zip_month:
+                raise SnapshotError(
+                    f"{pair}: bar date {day} does not match zip month "
+                    f"{zip_month} in {zip_path.name}"
+                )
+            if day in bars:
+                raise SnapshotError(
+                    f"{pair}: duplicate UTC day {day} across monthly zips"
+                )
             bars[day] = bar
     return bars
 
@@ -390,6 +437,7 @@ def load_corporate_actions(
     if not path.is_file():
         raise SnapshotError(f"corporate actions file not found: {path}")
     actions: list[CorporateAction] = []
+    last_spin_ref_by_symbol: dict[str, str] = {}
     with path.open(encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         if reader.fieldnames is None:
@@ -452,6 +500,14 @@ def load_corporate_actions(
                 raise SnapshotError(
                     f"{path}:{line_no}: kept_pair and spun_off_pair must be non-empty"
                 )
+            prev_ref = last_spin_ref_by_symbol.get(cmc_symbol)
+            if prev_ref is not None and not (prev_ref < reference):
+                raise SnapshotError(
+                    f"{path}:{line_no}: spin_off rows for {cmc_symbol} must appear "
+                    f"in ascending reference_date order "
+                    f"(previous {prev_ref} vs {reference})"
+                )
+            last_spin_ref_by_symbol[cmc_symbol] = reference
             actions.append(
                 CorporateAction(
                     cmc_symbol=cmc_symbol,
@@ -489,11 +545,24 @@ def spin_off_factor(
                 f"spin_off {action.cmc_symbol}: missing {pair} bar on "
                 f"reference_date {ref}"
             )
+    kept_quote = quote_asset_from_pair(action.kept_pair)
+    spun_quote = quote_asset_from_pair(action.spun_off_pair)
+    if kept_quote not in _USD_STABLE_QUOTES or spun_quote not in _USD_STABLE_QUOTES:
+        raise SnapshotError(
+            f"spin_off {action.cmc_symbol}: quote assets must be USD stablecoins "
+            f"{sorted(_USD_STABLE_QUOTES)}, got kept={kept_quote} spun={spun_quote}"
+        )
     kept_open = pair_bars[action.kept_pair][ref].open
     spun_open = pair_bars[action.spun_off_pair][ref].open
-    if kept_open == 0:
+    if not (math.isfinite(kept_open) and kept_open > 0):
         raise SnapshotError(
-            f"spin_off {action.cmc_symbol}: kept_open is zero on {ref}"
+            f"spin_off {action.cmc_symbol}: kept_open not finite/>0 on {ref}: "
+            f"{kept_open!r}"
+        )
+    if not (math.isfinite(spun_open) and spun_open > 0):
+        raise SnapshotError(
+            f"spin_off {action.cmc_symbol}: spun_off_open not finite/>0 on {ref}: "
+            f"{spun_open!r}"
         )
     factor = (kept_open + spun_open) / kept_open
     return AppliedSpinOff(
@@ -501,7 +570,7 @@ def spin_off_factor(
         kept_open=kept_open,
         spun_off_open=spun_open,
         factor=factor,
-        spun_off_quote=quote_asset_from_pair(action.spun_off_pair),
+        spun_off_quote=spun_quote,
     )
 
 
@@ -951,22 +1020,30 @@ def build_snapshot(
         needed_pairs.add(action.spun_off_pair)
 
     pair_bars: dict[str, dict[str, RawBar]] = {}
-    listing_fetched: dict[str, str] = {}
     first_bar_dates: dict[str, str | None] = {}
-    for pair in sorted(needed_pairs):
+    source_pairs = sorted(needed_pairs)
+    for pair in source_pairs:
         listing = ba.load_pair_listing(cache_dir, pair)
-        listing_fetched[pair] = listing.fetched_at_utc
         pair_bars[pair] = load_pair_bars_offline(
             pair,
             cache_dir=cache_dir,
             from_month=from_month,
             to_month=to_month,
             cutoff_utc=cutoff_utc,
+            start_date=start_date,
+            end_date=end_date,
         )
         first_bar_dates[pair] = first_bar_date_for_pair(
             listing_keys=listing.keys,
             bars_in_range=pair_bars[pair],
             from_month=from_month,
+        )
+
+    if first_bar_dates.get("BTCUSDT") is not None:
+        raise SnapshotError(
+            f"BTCUSDT first (listing-day) bar "
+            f"{first_bar_dates['BTCUSDT']} falls inside the policy range; "
+            "benchmark and BTC conversion must not use a listing-day bar"
         )
 
     # Restrict bars to the screening day window (months may include edges).
@@ -1020,6 +1097,14 @@ def build_snapshot(
             first_bar_dates=first_bar_dates,
         )
         if series is not None:
+            ref_rows = [r for r in series.rows if r.date == action.reference_date]
+            if len(ref_rows) != 1 or ref_rows[0].pair != action.kept_pair:
+                got = ref_rows[0].pair if len(ref_rows) == 1 else None
+                raise SnapshotError(
+                    f"spin_off {action.cmc_symbol}: series on "
+                    f"reference_date {action.reference_date} must use "
+                    f"kept_pair {action.kept_pair}, got {got!r}"
+                )
             series.rows = apply_spin_off_to_rows(
                 series.rows,
                 reference_date=action.reference_date,
@@ -1063,18 +1148,13 @@ def build_snapshot(
             "sha256": _sha256_bytes(bench_raw),
         }
 
-        used_pairs = sorted(
-            {
-                seg.pair
-                for series in series_by_code.values()
-                for seg in series.segments
-            }
-            | {"BTCUSDT"}
-        )
+        terminal_last_dates = {
+            code: series.rows[-1].date
+            for code, series in sorted(series_by_code.items())
+            if series.rows and series.rows[-1].date < end_date
+        }
         provenance = {
             "builder": BUILDER_NAME,
-            "python_version": sys.version.split()[0],
-            "pandas_version": pd.__version__,
             "policy_dates": {
                 "default_start_date": start_date,
                 "end_date": end_date,
@@ -1082,9 +1162,7 @@ def build_snapshot(
                     "%Y-%m-%dT%H:%M:%SZ"
                 ),
             },
-            "listing_fetched_at_utc": {
-                p: listing_fetched[p] for p in used_pairs if p in listing_fetched
-            },
+            "source_pairs": source_pairs,
             "source_segments": {
                 code: [
                     {
@@ -1142,6 +1220,7 @@ def build_snapshot(
                     for a in record_only_actions
                 ],
             ],
+            "terminal_last_dates": terminal_last_dates,
             "coins_with_no_data": coins_with_no_data,
         }
 
@@ -1256,6 +1335,8 @@ def main(argv: list[str] | None = None) -> int:
         print("unchanged")
     print(f"snapshot path: {result.snapshot_dir}")
     print(f"manifest sha256: {result.manifest_sha256}")
+    print(f"python_version: {sys.version.split()[0]}")
+    print(f"pandas_version: {pd.__version__}")
     print(f"codes written: {len(result.codes_written)}")
     print(f"total rows: {result.total_rows}")
     print(
@@ -1266,6 +1347,23 @@ def main(argv: list[str] | None = None) -> int:
             else "(none)"
         )
     )
+    try:
+        built_manifest = json.loads(
+            (result.snapshot_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        source_pairs = (built_manifest.get("provenance") or {}).get("source_pairs") or []
+        cache = args.cache_dir
+        listing_lines: list[str] = []
+        for pair in source_pairs:
+            try:
+                listing = ba.load_pair_listing(cache, pair)
+                listing_lines.append(f"  {pair}: {listing.fetched_at_utc}")
+            except ba.ArchiveError:
+                listing_lines.append(f"  {pair}: (missing listing)")
+        print("listing_fetched_at_utc:")
+        print("\n".join(listing_lines) if listing_lines else "  (none)")
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+        print("listing_fetched_at_utc: (unavailable)")
     for code, count in sorted(result.gap_counts.items()):
         print(f"gaps {code}: {count}")
     top = _top_seams(result.seams, 10)
