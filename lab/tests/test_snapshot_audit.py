@@ -625,3 +625,166 @@ def test_cross_check_network_error_exit_2(tmp_path: Path) -> None:
         throttle=sa._OkxHistoryThrottle(sleeper=lambda _s: None),
     )
     assert code == 2
+
+
+# --- halts (1h short-day report) ---------------------------------------------
+
+
+def _ms_h(year: int, month: int, day: int, hour: int = 0) -> int:
+    return int(
+        datetime(year, month, day, hour, tzinfo=timezone.utc).timestamp() * 1000
+    )
+
+
+def _hourly_bar_line(year: int, month: int, day: int, hour: int) -> str:
+    ot = _ms_h(year, month, day, hour)
+    ct = ot + 3_600_000 - 1
+    return f"{ot},10.0,11.0,9.0,10.5,1.0,{ct},100.0,10,0.5,0.5,0"
+
+
+def _hourly_zip_bytes(hours: list[tuple[int, int, int, int]]) -> bytes:
+    """Build a monthly 1h zip from (year, month, day, hour) open times."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        lines = [_hourly_bar_line(y, m, d, h) for y, m, d, h in hours]
+        zf.writestr("klines.csv", "\n".join(lines) + "\n")
+    return buf.getvalue()
+
+
+def _s3_list_xml(keys: list[str]) -> bytes:
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+    ]
+    for key in keys:
+        parts.append(f"<Contents><Key>{key}</Key></Contents>")
+    parts.append("<IsTruncated>false</IsTruncated></ListBucketResult>")
+    return "".join(parts).encode()
+
+
+def _halts_policy() -> ScreeningPolicy:
+    return ScreeningPolicy(
+        default_start_date="2018-01-01",
+        end_date="2018-01-03",
+        benchmark="BTC-USDT",
+        interval="1D",
+    )
+
+
+def test_count_hourly_bars_by_utc_day(tmp_path: Path) -> None:
+    payload = _hourly_zip_bytes(
+        [(2018, 1, 1, h) for h in range(20)]
+        + [(2018, 1, 2, h) for h in range(24)]
+    )
+    path = tmp_path / "BTCUSDT-1h-2018-01.zip"
+    path.write_bytes(payload)
+    counts = sa.count_hourly_bars_by_utc_day(path)
+    assert counts["2018-01-01"] == 20
+    assert counts["2018-01-02"] == 24
+
+
+def test_halt_label_both_one_and_long() -> None:
+    assert sa.halt_label(20, 20) == "both short"
+    assert sa.halt_label(23, 24) == "one pair short"
+    assert sa.halt_label(24, 22) == "one pair short"
+    assert sa.halt_label(18, 24) == "one pair short long"
+    assert sa.halt_label(10, 12) == "both short long"
+    assert sa.halt_label(19, 19) == "both short"
+
+
+def test_halts_labels_and_1h_listings_leave_1d_untouched(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_root = tmp_path / "binance_cache"
+    cache_root.mkdir()
+    # Pre-existing 1d listing that must not be rewritten.
+    one_d_key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2018-01.zip"
+    ba.save_pair_listing(
+        cache_root,
+        "BTCUSDT",
+        [one_d_key],
+        fetched_at_utc="2019-01-01T00:00:00Z",
+    )
+    one_d_listing = ba.listing_path(cache_root, "BTCUSDT")
+    one_d_before = one_d_listing.read_text(encoding="utf-8")
+
+    btc_key = "data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2018-01.zip"
+    eth_key = "data/spot/monthly/klines/ETHUSDT/1h/ETHUSDT-1h-2018-01.zip"
+    # Day1: both short, long (18/17). Day2: one pair short (23/24). Day3: full.
+    btc_hours = (
+        [(2018, 1, 1, h) for h in range(18)]
+        + [(2018, 1, 2, h) for h in range(23)]
+        + [(2018, 1, 3, h) for h in range(24)]
+    )
+    eth_hours = (
+        [(2018, 1, 1, h) for h in range(17)]
+        + [(2018, 1, 2, h) for h in range(24)]
+        + [(2018, 1, 3, h) for h in range(24)]
+    )
+    payloads = {
+        btc_key: _hourly_zip_bytes(btc_hours),
+        eth_key: _hourly_zip_bytes(eth_hours),
+    }
+    digests = {k: hashlib.sha256(v).hexdigest() for k, v in payloads.items()}
+
+    def fetch(url: str) -> bytes:
+        if "prefix=" in url and "BTCUSDT" in url and "1h" in url:
+            return _s3_list_xml([btc_key])
+        if "prefix=" in url and "ETHUSDT" in url and "1h" in url:
+            return _s3_list_xml([eth_key])
+        if url.endswith(".CHECKSUM"):
+            key = url.removeprefix("https://data.binance.vision/").removesuffix(
+                ".CHECKSUM"
+            )
+            name = Path(key).name
+            return f"{digests[key]}  {name}\n".encode()
+        if "data.binance.vision/" in url and url.endswith(".zip"):
+            key = url.removeprefix("https://data.binance.vision/")
+            return payloads[key]
+        raise AssertionError(f"unexpected url: {url}")
+
+    code = sa.run_halts(
+        policy=_halts_policy(),
+        cache_dir=cache_root,
+        fetch_bytes=fetch,
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "2018-01-01\t18\t17\tboth short long" in out
+    assert "2018-01-02\t23\t24\tone pair short" in out
+    assert not any(line.startswith("2018-01-03\t") for line in out.splitlines())
+
+    hourly = sa.hourly_cache_dir(cache_root)
+    assert (hourly / "_listings" / "BTCUSDT.json").is_file()
+    assert (hourly / "_listings" / "ETHUSDT.json").is_file()
+    assert (hourly / "BTCUSDT-1h-2018-01.zip").is_file()
+    assert (hourly / "ETHUSDT-1h-2018-01.zip").is_file()
+    # 1d listing untouched; no 1d zip written by halts.
+    assert one_d_listing.read_text(encoding="utf-8") == one_d_before
+    assert not (cache_root / "BTCUSDT-1h-2018-01.zip").exists()
+    assert not (cache_root / "_listings" / "ETHUSDT.json").exists()
+
+
+def test_halts_checksum_mismatch_exit_2(tmp_path: Path) -> None:
+    cache_root = tmp_path / "binance_cache"
+    btc_key = "data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2018-01.zip"
+    eth_key = "data/spot/monthly/klines/ETHUSDT/1h/ETHUSDT-1h-2018-01.zip"
+    good = _hourly_zip_bytes([(2018, 1, 1, h) for h in range(24)])
+
+    def fetch(url: str) -> bytes:
+        if "prefix=" in url and "BTCUSDT" in url and "1h" in url:
+            return _s3_list_xml([btc_key])
+        if "prefix=" in url and "ETHUSDT" in url and "1h" in url:
+            return _s3_list_xml([eth_key])
+        if url.endswith(".CHECKSUM"):
+            return f"{'0' * 64}  {Path(url).name.removesuffix('.CHECKSUM')}\n".encode()
+        if url.endswith(".zip"):
+            return good
+        raise AssertionError(f"unexpected url: {url}")
+
+    code = sa.run_halts(
+        policy=_halts_policy(),
+        cache_dir=cache_root,
+        fetch_bytes=fetch,
+    )
+    assert code == 2

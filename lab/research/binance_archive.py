@@ -4,11 +4,15 @@ Single copy used by coverage checks and snapshot builders. Fail-closed:
 empty S3 listing means no data; network errors after retries and checksum
 mismatches raise ``ArchiveError``.
 
-Cache layout under ``cache_dir``::
+Cache layout under ``cache_dir`` (``interval`` defaults to ``1d``)::
 
-    <PAIR>-1d-YYYY-MM.zip
-    <PAIR>-1d-YYYY-MM.zip.CHECKSUM   # raw remote checksum bytes
-    _listings/<PAIR>.json            # full monthly zip keys + fetched_at_utc
+    <PAIR>-{interval}-YYYY-MM.zip
+    <PAIR>-{interval}-YYYY-MM.zip.CHECKSUM   # raw remote checksum bytes
+    _listings/<PAIR>.json                    # full monthly zip keys + fetched_at_utc
+
+Callers that need another interval (e.g. ``1h``) pass ``interval=`` and typically
+use a separate cache root such as ``<binance cache>/1h/`` so 1d files stay
+untouched.
 """
 
 from __future__ import annotations
@@ -40,10 +44,12 @@ _DEFAULT_CORPORATE_ACTIONS = (
 
 _S3_LIST_BASE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 _DATA_BASE = "https://data.binance.vision"
-_LIST_PREFIX_TMPL = "data/spot/monthly/klines/{pair}/1d/"
-# Binance Vision monthly kline name: {PAIR}-1d-YYYY-MM.zip
-_MONTH_IN_KEY_RE = re.compile(r"-1d-(\d{4})-(\d{2})\.zip$")
+_DEFAULT_INTERVAL = "1d"
+_LIST_PREFIX_TMPL = "data/spot/monthly/klines/{pair}/{interval}/"
+# Binance Vision monthly kline name: {PAIR}-{interval}-YYYY-MM.zip
+_MONTH_IN_KEY_RE = re.compile(r"-([^-]+)-(\d{4})-(\d{2})\.zip$")
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_INTERVAL_RE = re.compile(r"^[0-9]+[a-zA-Z]+$")
 _LISTINGS_DIRNAME = "_listings"
 
 _MAX_RETRIES = 4
@@ -217,12 +223,20 @@ def parse_s3_list_xml(xml_text: str) -> tuple[list[str], bool, str | None]:
     return keys, is_truncated, next_marker
 
 
+def normalize_interval(interval: str) -> str:
+    """Validate a Binance Vision kline interval token (default callers use ``1d``)."""
+    text = (interval or "").strip()
+    if not _INTERVAL_RE.fullmatch(text):
+        raise ValueError(f"interval must look like 1d/1h, got {interval!r}")
+    return text
+
+
 def month_from_zip_key(key: str) -> str | None:
     """Return YYYY-MM from a Binance Vision monthly kline key, or None."""
     match = _MONTH_IN_KEY_RE.search(Path(key).name)
     if not match:
         return None
-    return f"{match.group(1)}-{match.group(2)}"
+    return f"{match.group(2)}-{match.group(3)}"
 
 
 def filter_keys_to_month_range(
@@ -245,9 +259,16 @@ def filter_keys_to_month_range(
     return sorted(set(kept))
 
 
-def _fetch_all_monthly_zip_keys(pair: str, fetch_bytes: FetchBytes) -> list[str]:
-    """List every monthly 1d kline .zip key for a pair from the network."""
-    prefix = _LIST_PREFIX_TMPL.format(pair=pair)
+def _fetch_all_monthly_zip_keys(
+    pair: str,
+    fetch_bytes: FetchBytes,
+    *,
+    interval: str = _DEFAULT_INTERVAL,
+) -> list[str]:
+    """List every monthly kline .zip key for a pair/interval from the network."""
+    prefix = _LIST_PREFIX_TMPL.format(
+        pair=pair, interval=normalize_interval(interval)
+    )
     marker: str | None = None
     all_keys: list[str] = []
     while True:
@@ -276,9 +297,11 @@ def list_monthly_zip_keys(
     cache_dir: Path | None = None,
     fetch_bytes: FetchBytes | None = None,
     offline: bool = False,
+    interval: str = _DEFAULT_INTERVAL,
 ) -> list[str]:
-    """List monthly 1d kline .zip keys for a spot pair (empty = no data).
+    """List monthly kline .zip keys for a spot pair (empty = no data).
 
+    ``interval`` defaults to ``1d`` (unchanged 1d listing/download behavior).
     Only months inside ``from_month``..``to_month`` (inclusive) are returned.
 
     Online (default): always lists from the network. When ``cache_dir`` is set,
@@ -290,6 +313,7 @@ def list_monthly_zip_keys(
     end = parse_month(to_month, label="to_month")
     if start > end:
         raise ValueError(f"from_month {start} is after to_month {end}")
+    interval_norm = normalize_interval(interval)
 
     if offline:
         if cache_dir is None:
@@ -298,7 +322,7 @@ def list_monthly_zip_keys(
         return filter_keys_to_month_range(listing.keys, start, end)
 
     fetch = fetch_bytes or default_fetch_bytes
-    all_keys = _fetch_all_monthly_zip_keys(pair, fetch)
+    all_keys = _fetch_all_monthly_zip_keys(pair, fetch, interval=interval_norm)
     if cache_dir is not None:
         save_pair_listing(cache_dir, pair, all_keys)
     return filter_keys_to_month_range(all_keys, start, end)

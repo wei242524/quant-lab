@@ -1,8 +1,12 @@
-"""Offline snapshot audit and optional OKX close cross-check.
+"""Offline snapshot audit, OKX close cross-check, and Binance 1h halt report.
 
 ``audit`` is read-only and never touches the network.
 ``cross-check`` maps codes via ``okx_instids.csv`` and may call OKX public
 ``history-candles`` (throttled to the documented IP rate limit).
+``halts`` downloads BTCUSDT/ETHUSDT 1h monthly klines (network allowed) and
+reports UTC days with fewer than 24 hourly bars. A missing hourly bar means no
+trade in that hour on Binance (halt or archive gap); only 2018-02-08 is
+confirmed by news; on such days daily bars cover part of the day.
 """
 
 from __future__ import annotations
@@ -10,10 +14,13 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import sys
 import time
+import zipfile
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date as date_cls
 from datetime import datetime, timedelta, timezone
@@ -51,7 +58,13 @@ _DIFF_FLAG = 0.03
 
 _DEFAULT_OKX_INSTIDS = Path(__file__).resolve().parent / "okx_instids.csv"
 
+_HALT_PAIRS = ("BTCUSDT", "ETHUSDT")
+_HALT_INTERVAL = "1h"
+_HALT_FULL_HOURS = 24
+_HALT_LONG_THRESHOLD = 19
+
 FetchJson = Callable[[str], dict]
+FetchBytes = ba.FetchBytes
 
 
 class AuditError(Exception):
@@ -860,10 +873,151 @@ def run_cross_check(
     return 0
 
 
+# --- Binance 1h halt report --------------------------------------------------
+
+
+def hourly_cache_dir(cache_dir: Path) -> Path:
+    """Return ``<binance cache>/1h`` — 1h zips and listings live only here."""
+    return cache_dir / _HALT_INTERVAL
+
+
+def iter_dates_inclusive(start_date: str, end_date: str) -> list[str]:
+    start = date_cls.fromisoformat(start_date)
+    end = date_cls.fromisoformat(end_date)
+    if start > end:
+        raise ValueError(f"start_date {start_date} is after end_date {end_date}")
+    out: list[str] = []
+    cur = start
+    while cur <= end:
+        out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def count_hourly_bars_by_utc_day(zip_path: Path) -> dict[str, int]:
+    """Count 1h bars per UTC calendar day inside a monthly kline zip."""
+    counts: dict[str, int] = defaultdict(int)
+    detected: ba.OpenTimeUnit | None = None
+    with zipfile.ZipFile(zip_path) as zf:
+        names = [n for n in zf.namelist() if n.endswith(".csv")]
+        if not names:
+            raise ba.ArchiveError(f"no CSV inside {zip_path.name}")
+        with zf.open(names[0]) as raw:
+            text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+            reader = csv.reader(text)
+            for row in reader:
+                if not row:
+                    continue
+                if row[0].strip().lower() in ("open_time", "open time"):
+                    continue
+                unit = ba.detect_open_time_unit(row[0])
+                if detected is None:
+                    detected = unit
+                elif unit != detected:
+                    raise ba.ArchiveError(
+                        f"mixed open-time units in {zip_path.name}: "
+                        f"{detected} and {unit}"
+                    )
+                day = ba.open_time_to_utc_date(row[0], unit)
+                counts[day] += 1
+    return dict(counts)
+
+
+def halt_label(btc_hours: int, eth_hours: int) -> str:
+    """Return short-day label; append `` long`` when min hours < 19."""
+    if btc_hours < _HALT_FULL_HOURS and eth_hours < _HALT_FULL_HOURS:
+        base = "both short"
+    else:
+        base = "one pair short"
+    if min(btc_hours, eth_hours) < _HALT_LONG_THRESHOLD:
+        return f"{base} long"
+    return base
+
+
+def load_pair_hourly_counts(
+    pair: str,
+    *,
+    from_month: str,
+    to_month: str,
+    hourly_cache: Path,
+    fetch_bytes: FetchBytes,
+) -> dict[str, int]:
+    """List/download verified 1h zips under ``hourly_cache``; count bars/day."""
+    keys = ba.list_monthly_zip_keys(
+        pair,
+        from_month=from_month,
+        to_month=to_month,
+        cache_dir=hourly_cache,
+        fetch_bytes=fetch_bytes,
+        offline=False,
+        interval=_HALT_INTERVAL,
+    )
+    totals: dict[str, int] = defaultdict(int)
+    for key in keys:
+        zip_path = ba.download_zip_verified(
+            key, hourly_cache, fetch_bytes=fetch_bytes, offline=False
+        )
+        for day, n in count_hourly_bars_by_utc_day(zip_path).items():
+            totals[day] += n
+    return dict(totals)
+
+
+def run_halts(
+    *,
+    policy: ScreeningPolicy = SCREENING,
+    cache_dir: Path | None = None,
+    fetch_bytes: FetchBytes | None = None,
+) -> int:
+    """Download BTC/ETH 1h months for the policy window and print short days.
+
+    Writes only under ``<cache_dir>/1h/``. Never touches the snapshot directory
+    or the 1d cache tree. Exit 0 on success; 2 on network/checksum failures.
+    """
+    start_date, end_date, _cutoff = policy_dates(policy)
+    from_month = start_date[:7]
+    to_month = end_date[:7]
+    root = cache_dir if cache_dir is not None else ba.default_cache_dir()
+    hourly_cache = hourly_cache_dir(root)
+    fetch = fetch_bytes or ba.default_fetch_bytes
+
+    print(f"halts: pairs={','.join(_HALT_PAIRS)} interval={_HALT_INTERVAL}")
+    print(f"date range: {start_date} .. {end_date} (months {from_month}..{to_month})")
+    print(f"1h cache: {hourly_cache}")
+
+    try:
+        counts: dict[str, dict[str, int]] = {}
+        for pair in _HALT_PAIRS:
+            counts[pair] = load_pair_hourly_counts(
+                pair,
+                from_month=from_month,
+                to_month=to_month,
+                hourly_cache=hourly_cache,
+                fetch_bytes=fetch,
+            )
+    except (ba.ArchiveError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        "date\tBTCUSDT_hours\tETHUSDT_hours\tlabel "
+        f"(short if <{_HALT_FULL_HOURS}; long if min<{_HALT_LONG_THRESHOLD})"
+    )
+    for day in iter_dates_inclusive(start_date, end_date):
+        btc_n = counts["BTCUSDT"].get(day, 0)
+        eth_n = counts["ETHUSDT"].get(day, 0)
+        if btc_n >= _HALT_FULL_HOURS and eth_n >= _HALT_FULL_HOURS:
+            continue
+        print(f"{day}\t{btc_n}\t{eth_n}\t{halt_label(btc_n, eth_n)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m lab.research.snapshot_audit",
-        description="Audit a Binance screening snapshot; optional OKX cross-check.",
+        description=(
+            "Audit a Binance screening snapshot; optional OKX cross-check "
+            "or Binance 1h halt report."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -898,7 +1052,22 @@ def main(argv: list[str] | None = None) -> int:
         help="OKX instrument id map CSV (cmc_symbol,okx_inst_id,evidence)",
     )
 
+    halts = sub.add_parser(
+        "halts",
+        help="Report UTC days with <24 BTCUSDT/ETHUSDT 1h bars (network ok).",
+    )
+    halts.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Binance archive root; 1h data is stored under <cache>/1h/",
+    )
+
     args = parser.parse_args(argv)
+
+    if args.command == "halts":
+        return run_halts(cache_dir=args.cache_dir)
+
     snapshot = args.snapshot or resolve_default_snapshot_dir()
 
     if args.command == "audit":
