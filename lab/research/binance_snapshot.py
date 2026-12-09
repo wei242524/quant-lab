@@ -1,0 +1,789 @@
+"""Deterministic Binance screening-zone snapshot builder (offline cache only).
+
+Builds a frozen snapshot under ``~/.vibe-trading/runs/_snapshots/`` from the
+local Binance archive cache. Never calls the network (``offline=True`` only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import zipfile
+from dataclasses import dataclass, field
+from datetime import date as date_cls
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Iterable
+
+import pandas as pd
+
+from lab.research import binance_archive as ba
+from lab.research.binance_coverage import (
+    SymbolMapRow,
+    _DEFAULT_SYMBOL_MAP,
+    _DEFAULT_UNIVERSE,
+    load_symbol_map,
+    load_universe,
+)
+from lab.screening.policy import SCREENING, ScreeningPolicy
+
+BUILDER_NAME = "lab.research.binance_snapshot"
+_SNAPSHOT_DIR_PREFIX = "binance_1d_"
+_DEFAULT_SNAPSHOT_ROOT = Path.home() / ".vibe-trading" / "runs" / "_snapshots"
+
+
+class SnapshotError(Exception):
+    """Fail-closed snapshot build failure."""
+
+
+@dataclass(frozen=True)
+class RawBar:
+    """One daily kline with quote volume and open/close times in milliseconds."""
+
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    quote_volume: float
+    open_time_ms: int
+    close_time_ms: int
+
+
+@dataclass(frozen=True)
+class BuiltRow:
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    pair: str
+    converted: bool
+
+
+@dataclass(frozen=True)
+class Seam:
+    date: str
+    previous_pair: str
+    new_pair: str
+    previous_close: float
+    new_open: float
+    ratio: float
+
+
+@dataclass(frozen=True)
+class SourceSegment:
+    pair: str
+    converted: bool
+    first_date: str
+    last_date: str
+
+
+@dataclass
+class CoinSeries:
+    code: str
+    rows: list[BuiltRow] = field(default_factory=list)
+    segments: list[SourceSegment] = field(default_factory=list)
+    gaps: list[str] = field(default_factory=list)
+    seams: list[Seam] = field(default_factory=list)
+
+
+@dataclass
+class BuildResult:
+    snapshot_dir: Path
+    manifest_sha256: str
+    codes_written: list[str]
+    total_rows: int
+    coins_with_no_data: list[str]
+    gap_counts: dict[str, int]
+    seams: list[Seam]
+    unchanged: bool = False
+
+
+def policy_dates(policy: ScreeningPolicy = SCREENING) -> tuple[str, str, datetime]:
+    """Return (start_date, end_date, cutoff_utc) from screening policy."""
+    return policy.default_start_date, policy.end_date, policy.cutoff_utc
+
+
+def snapshot_dirname(start_date: str, end_date: str) -> str:
+    return f"{_SNAPSHOT_DIR_PREFIX}{start_date}_{end_date}"
+
+
+def default_snapshot_dir(
+    start_date: str,
+    end_date: str,
+    *,
+    snapshot_root: Path = _DEFAULT_SNAPSHOT_ROOT,
+) -> Path:
+    return snapshot_root / snapshot_dirname(start_date, end_date)
+
+
+def frame_code(cmc_symbol: str) -> str:
+    return f"{cmc_symbol}-USDT"
+
+
+def frame_relpath(cmc_symbol: str) -> str:
+    return f"frames/{frame_code(cmc_symbol)}.csv"
+
+
+def _date_in_valid_window(day: str, valid_from: str, valid_to: str) -> bool:
+    """Empty bounds are open-ended."""
+    if valid_from and day < valid_from:
+        return False
+    if valid_to and day > valid_to:
+        return False
+    return True
+
+
+def _iter_days(start_date: str, end_date: str) -> list[str]:
+    start = date_cls.fromisoformat(start_date)
+    end = date_cls.fromisoformat(end_date)
+    if start > end:
+        raise SnapshotError(f"start_date {start_date} is after end_date {end_date}")
+    out: list[str] = []
+    cur = start
+    while cur <= end:
+        out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def _ms_to_utc_datetime(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+
+
+def _cutoff_as_utc(cutoff: datetime) -> datetime:
+    if cutoff.tzinfo is None:
+        return cutoff.replace(tzinfo=timezone.utc)
+    return cutoff.astimezone(timezone.utc)
+
+
+def _parse_kline_zip(
+    zip_path: Path,
+    *,
+    cutoff_utc: datetime,
+) -> dict[str, RawBar]:
+    """Parse a monthly kline zip into date -> RawBar; enforce ms and close cutoff."""
+    cutoff = _cutoff_as_utc(cutoff_utc)
+    bars: dict[str, RawBar] = {}
+    with zipfile.ZipFile(zip_path) as zf:
+        names = [n for n in zf.namelist() if n.endswith(".csv")]
+        if not names:
+            raise SnapshotError(f"no CSV inside {zip_path.name}")
+        with zf.open(names[0]) as raw:
+            text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+            reader = csv.reader(text)
+            for row in reader:
+                if not row:
+                    continue
+                if row[0].strip().lower() in ("open_time", "open time"):
+                    continue
+                if len(row) < 8:
+                    raise SnapshotError(
+                        f"kline row in {zip_path.name} has fewer than 8 columns"
+                    )
+                unit = ba.detect_open_time_unit(row[0])
+                if unit != "ms":
+                    raise SnapshotError(
+                        f"open time not in milliseconds in {zip_path.name}: "
+                        f"detected {unit}"
+                    )
+                try:
+                    open_time_ms = int(float(row[0]))
+                    close_time_ms = int(float(row[6]))
+                    o = float(row[1])
+                    h = float(row[2])
+                    low = float(row[3])
+                    c = float(row[4])
+                    quote_volume = float(row[7])
+                except (TypeError, ValueError) as exc:
+                    raise SnapshotError(
+                        f"invalid kline fields in {zip_path.name}: {exc}"
+                    ) from exc
+                close_dt = _ms_to_utc_datetime(close_time_ms)
+                if close_dt >= cutoff:
+                    raise SnapshotError(
+                        f"close time {close_dt.isoformat()} is not before cutoff "
+                        f"{cutoff.isoformat()} in {zip_path.name}"
+                    )
+                day = ba.open_time_to_utc_date(open_time_ms, "ms")
+                bars[day] = RawBar(
+                    date=day,
+                    open=o,
+                    high=h,
+                    low=low,
+                    close=c,
+                    quote_volume=quote_volume,
+                    open_time_ms=open_time_ms,
+                    close_time_ms=close_time_ms,
+                )
+    return bars
+
+
+def _pair_quotes(base: str) -> list[str]:
+    """Return USDT/BTC pair symbols for a base, skipping quote==base."""
+    pairs: list[str] = []
+    for quote in ("USDT", "BTC"):
+        if base == quote:
+            continue
+        pairs.append(f"{base}{quote}")
+    return pairs
+
+
+def _month_span(start_date: str, end_date: str) -> tuple[str, str]:
+    return start_date[:7], end_date[:7]
+
+
+def load_pair_bars_offline(
+    pair: str,
+    *,
+    cache_dir: Path,
+    from_month: str,
+    to_month: str,
+    cutoff_utc: datetime,
+) -> dict[str, RawBar]:
+    """Load and verify all offline monthly zips for ``pair`` in the month range."""
+    keys = ba.list_monthly_zip_keys(
+        pair,
+        from_month=from_month,
+        to_month=to_month,
+        cache_dir=cache_dir,
+        offline=True,
+    )
+    bars: dict[str, RawBar] = {}
+    for key in keys:
+        zip_path = ba.download_zip_verified(key, cache_dir, offline=True)
+        for day, bar in _parse_kline_zip(zip_path, cutoff_utc=cutoff_utc).items():
+            bars[day] = bar
+    return bars
+
+
+def _candidate_rows_for_day(
+    map_rows: list[SymbolMapRow], day: str
+) -> list[SymbolMapRow]:
+    return [
+        r
+        for r in map_rows
+        if r.status == "mapped"
+        and r.binance_base
+        and _date_in_valid_window(day, r.valid_from, r.valid_to)
+    ]
+
+
+def _build_coin_series(
+    cmc_symbol: str,
+    map_rows: list[SymbolMapRow],
+    *,
+    pair_bars: dict[str, dict[str, RawBar]],
+    days: list[str],
+) -> CoinSeries | None:
+    """Build one coin's USDT series, or None if no rows at all."""
+    code = frame_code(cmc_symbol)
+    built: list[BuiltRow] = []
+    for day in days:
+        candidates = _candidate_rows_for_day(map_rows, day)
+        bases_with_data: list[tuple[str, RawBar | None, RawBar | None]] = []
+        for row in candidates:
+            base = row.binance_base.strip().upper()
+            usdt_pair = f"{base}USDT"
+            btc_pair = f"{base}BTC" if base != "BTC" else None
+            usdt_bar = pair_bars.get(usdt_pair, {}).get(day)
+            btc_bar = (
+                pair_bars.get(btc_pair, {}).get(day) if btc_pair is not None else None
+            )
+            if usdt_bar is not None or btc_bar is not None:
+                bases_with_data.append((base, usdt_bar, btc_bar))
+        # Deduplicate by base (multiple map rows same base same day).
+        by_base: dict[str, tuple[RawBar | None, RawBar | None]] = {}
+        for base, usdt_bar, btc_bar in bases_with_data:
+            if base in by_base and by_base[base] != (usdt_bar, btc_bar):
+                raise SnapshotError(
+                    f"{cmc_symbol}: conflicting data for base {base} on {day}"
+                )
+            by_base[base] = (usdt_bar, btc_bar)
+        if len(by_base) > 1:
+            raise SnapshotError(
+                f"{cmc_symbol}: multiple bases with data on {day}: "
+                f"{sorted(by_base)} "
+            )
+        if not by_base:
+            continue
+        base, (usdt_bar, btc_bar) = next(iter(by_base.items()))
+        if usdt_bar is not None:
+            built.append(
+                BuiltRow(
+                    date=day,
+                    open=usdt_bar.open,
+                    high=usdt_bar.high,
+                    low=usdt_bar.low,
+                    close=usdt_bar.close,
+                    volume=usdt_bar.quote_volume,
+                    pair=f"{base}USDT",
+                    converted=False,
+                )
+            )
+            continue
+        assert btc_bar is not None
+        btcusdt = pair_bars.get("BTCUSDT", {}).get(day)
+        if btcusdt is None:
+            raise SnapshotError(
+                f"{cmc_symbol}: missing BTCUSDT on {day} for {base}BTC conversion"
+            )
+        built.append(
+            BuiltRow(
+                date=day,
+                open=btc_bar.open * btcusdt.open,
+                high=btc_bar.high * btcusdt.high,
+                low=btc_bar.low * btcusdt.low,
+                close=btc_bar.close * btcusdt.close,
+                volume=btc_bar.quote_volume * btcusdt.close,
+                pair=f"{base}BTC",
+                converted=True,
+            )
+        )
+
+    if not built:
+        return None
+
+    seams: list[Seam] = []
+    for prev, cur in zip(built, built[1:]):
+        if prev.pair != cur.pair:
+            ratio = cur.open / prev.close if prev.close != 0 else float("inf")
+            seams.append(
+                Seam(
+                    date=cur.date,
+                    previous_pair=prev.pair,
+                    new_pair=cur.pair,
+                    previous_close=prev.close,
+                    new_open=cur.open,
+                    ratio=ratio,
+                )
+            )
+
+    segments: list[SourceSegment] = []
+    seg_start = 0
+    for i in range(1, len(built) + 1):
+        end_seg = i == len(built) or (
+            built[i].pair != built[seg_start].pair
+            or built[i].converted != built[seg_start].converted
+        )
+        if end_seg:
+            first = built[seg_start]
+            last = built[i - 1]
+            segments.append(
+                SourceSegment(
+                    pair=first.pair,
+                    converted=first.converted,
+                    first_date=first.date,
+                    last_date=last.date,
+                )
+            )
+            seg_start = i
+
+    first_d = date_cls.fromisoformat(built[0].date)
+    last_d = date_cls.fromisoformat(built[-1].date)
+    present = {r.date for r in built}
+    gaps: list[str] = []
+    cur = first_d
+    while cur <= last_d:
+        iso = cur.isoformat()
+        if iso not in present:
+            gaps.append(iso)
+        cur += timedelta(days=1)
+
+    return CoinSeries(
+        code=code, rows=built, segments=segments, gaps=gaps, seams=seams
+    )
+
+
+def _format_csv_row(values: Iterable[object]) -> str:
+    return ",".join(str(v) if not isinstance(v, float) else repr(v) for v in values)
+
+
+def write_frame_csv(path: Path, rows: list[BuiltRow]) -> bytes:
+    lines = ["date,open,high,low,close,volume"]
+    for r in rows:
+        lines.append(
+            _format_csv_row([r.date, r.open, r.high, r.low, r.close, r.volume])
+        )
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    return payload
+
+
+def write_benchmark_csv(path: Path, bars: dict[str, RawBar], days: list[str]) -> bytes:
+    lines = ["date,open,close"]
+    for day in days:
+        bar = bars.get(day)
+        if bar is None:
+            continue
+        lines.append(_format_csv_row([day, bar.open, bar.close]))
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    path.write_bytes(payload)
+    return payload
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def _dir_file_map(root: Path) -> dict[str, bytes]:
+    mapping: dict[str, bytes] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            mapping[rel] = path.read_bytes()
+    return mapping
+
+
+def _dirs_byte_identical(a: Path, b: Path) -> bool:
+    return _dir_file_map(a) == _dir_file_map(b)
+
+
+def _atomic_replace_dir(temp_dir: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(temp_dir, target)
+
+
+def _file_roots_covering(snapshot_dir: Path):
+    from src.tools.path_utils import FileRoots
+
+    parent = snapshot_dir.resolve().parent
+    return FileRoots(
+        reads="",
+        writes="",
+        runs=str(parent),
+        runtime_root=parent,
+        swarm_runs_root=parent,
+        home=Path.home(),
+        cwd=Path.cwd(),
+    )
+
+
+def _validate_snapshot(
+    snapshot_dir: Path,
+    *,
+    codes: list[str],
+    start_date: str,
+    end_date: str,
+    benchmark_ticker: str,
+    policy: ScreeningPolicy,
+) -> None:
+    from backtest.frozen import load_frozen_benchmark, load_frozen_frames
+
+    manifest_path = snapshot_dir / "manifest.json"
+    roots = _file_roots_covering(snapshot_dir)
+    config = {
+        "codes": list(codes),
+        "start_date": start_date,
+        "end_date": end_date,
+        "interval": policy.interval,
+        "benchmark": benchmark_ticker,
+    }
+    load_frozen_frames(str(manifest_path), config, roots=roots)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ref = load_frozen_benchmark(str(manifest_path), manifest, config)
+    if ref is None:
+        raise SnapshotError("frozen benchmark loader returned None")
+    if ref.ticker != benchmark_ticker:
+        raise SnapshotError(
+            f"benchmark ticker mismatch: {ref.ticker!r} != {benchmark_ticker!r}"
+        )
+
+
+def _seam_to_dict(s: Seam) -> dict:
+    return {
+        "date": s.date,
+        "previous_pair": s.previous_pair,
+        "new_pair": s.new_pair,
+        "previous_close": s.previous_close,
+        "new_open": s.new_open,
+        "ratio": s.ratio,
+    }
+
+
+def build_snapshot(
+    *,
+    cache_dir: Path,
+    output_dir: Path | None = None,
+    policy: ScreeningPolicy = SCREENING,
+    universe_path: Path = _DEFAULT_UNIVERSE,
+    symbol_map_path: Path = _DEFAULT_SYMBOL_MAP,
+    snapshot_root: Path = _DEFAULT_SNAPSHOT_ROOT,
+) -> BuildResult:
+    """Build a deterministic screening-zone Binance snapshot from the offline cache."""
+    start_date, end_date, cutoff_utc = policy_dates(policy)
+    target = output_dir or default_snapshot_dir(
+        start_date, end_date, snapshot_root=snapshot_root
+    )
+    from_month, to_month = _month_span(start_date, end_date)
+    days = _iter_days(start_date, end_date)
+    benchmark_ticker = policy.benchmark
+
+    universe = load_universe(universe_path)
+    symbol_map = load_symbol_map(symbol_map_path, universe_path=universe_path)
+    by_symbol: dict[str, list[SymbolMapRow]] = {}
+    for row in symbol_map:
+        by_symbol.setdefault(row.cmc_symbol, []).append(row)
+
+    needed_pairs: set[str] = {"BTCUSDT"}
+    for _sym, rows in by_symbol.items():
+        for row in rows:
+            if row.status != "mapped" or not row.binance_base:
+                continue
+            needed_pairs.update(_pair_quotes(row.binance_base.strip().upper()))
+
+    pair_bars: dict[str, dict[str, RawBar]] = {}
+    listing_fetched: dict[str, str] = {}
+    for pair in sorted(needed_pairs):
+        listing = ba.load_pair_listing(cache_dir, pair)
+        listing_fetched[pair] = listing.fetched_at_utc
+        pair_bars[pair] = load_pair_bars_offline(
+            pair,
+            cache_dir=cache_dir,
+            from_month=from_month,
+            to_month=to_month,
+            cutoff_utc=cutoff_utc,
+        )
+
+    # Restrict bars to the screening day window (months may include edges).
+    for pair, bars in pair_bars.items():
+        pair_bars[pair] = {
+            d: b for d, b in bars.items() if start_date <= d <= end_date
+        }
+
+    series_by_code: dict[str, CoinSeries] = {}
+    coins_with_no_data: list[str] = []
+    all_seams: list[Seam] = []
+
+    for cmc_symbol, _name, _rank in universe:
+        mapped = [r for r in by_symbol.get(cmc_symbol, []) if r.status == "mapped"]
+        if not mapped:
+            coins_with_no_data.append(cmc_symbol)
+            continue
+        series = _build_coin_series(
+            cmc_symbol,
+            mapped,
+            pair_bars=pair_bars,
+            days=days,
+        )
+        if series is None:
+            coins_with_no_data.append(cmc_symbol)
+            continue
+        series_by_code[series.code] = series
+        all_seams.extend(series.seams)
+
+    coins_with_no_data = sorted(coins_with_no_data)
+
+    temp_dir = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    if temp_dir.exists():
+        shutil.rmtree(temp_dir)
+    temp_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        frames_meta: dict[str, dict] = {}
+        total_rows = 0
+        for code in sorted(series_by_code):
+            series = series_by_code[code]
+            cmc = code.removesuffix("-USDT")
+            rel = frame_relpath(cmc)
+            abs_path = temp_dir / rel
+            raw = write_frame_csv(abs_path, series.rows)
+            frames_meta[code] = {
+                "path": rel,
+                "sha256": _sha256_bytes(raw),
+                "rows": len(series.rows),
+            }
+            total_rows += len(series.rows)
+
+        bench_raw = write_benchmark_csv(
+            temp_dir / "benchmark_prices.csv",
+            pair_bars.get("BTCUSDT", {}),
+            days,
+        )
+        benchmark_input = {
+            "path": "benchmark_prices.csv",
+            "ticker": benchmark_ticker,
+            "sha256": _sha256_bytes(bench_raw),
+        }
+
+        used_pairs = sorted(
+            {
+                seg.pair
+                for series in series_by_code.values()
+                for seg in series.segments
+            }
+            | {"BTCUSDT"}
+        )
+        provenance = {
+            "builder": BUILDER_NAME,
+            "python_version": sys.version.split()[0],
+            "pandas_version": pd.__version__,
+            "policy_dates": {
+                "default_start_date": start_date,
+                "end_date": end_date,
+                "cutoff_utc": _cutoff_as_utc(cutoff_utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            },
+            "listing_fetched_at_utc": {
+                p: listing_fetched[p] for p in used_pairs if p in listing_fetched
+            },
+            "source_segments": {
+                code: [
+                    {
+                        "pair": seg.pair,
+                        "converted": seg.converted,
+                        "first_date": seg.first_date,
+                        "last_date": seg.last_date,
+                    }
+                    for seg in series.segments
+                ]
+                for code, series in sorted(series_by_code.items())
+            },
+            "gaps": {
+                code: series.gaps for code, series in sorted(series_by_code.items())
+            },
+            "seams": [_seam_to_dict(s) for s in all_seams],
+            "coins_with_no_data": coins_with_no_data,
+        }
+
+        manifest = {
+            "schema_version": 1,
+            "interval": policy.interval,
+            "frames": frames_meta,
+            "benchmark_input": benchmark_input,
+            "provenance": provenance,
+        }
+        manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        (temp_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
+
+        codes_written = sorted(frames_meta)
+        if codes_written:
+            _validate_snapshot(
+                temp_dir,
+                codes=codes_written,
+                start_date=start_date,
+                end_date=end_date,
+                benchmark_ticker=benchmark_ticker,
+                policy=policy,
+            )
+
+        manifest_sha = _sha256_file(temp_dir / "manifest.json")
+        gap_counts = {code: len(series_by_code[code].gaps) for code in codes_written}
+
+        if target.exists():
+            if _dirs_byte_identical(temp_dir, target):
+                shutil.rmtree(temp_dir)
+                return BuildResult(
+                    snapshot_dir=target,
+                    manifest_sha256=_sha256_file(target / "manifest.json"),
+                    codes_written=codes_written,
+                    total_rows=total_rows,
+                    coins_with_no_data=coins_with_no_data,
+                    gap_counts=gap_counts,
+                    seams=all_seams,
+                    unchanged=True,
+                )
+            shutil.rmtree(temp_dir)
+            raise SnapshotError(
+                f"snapshot target already exists with different bytes: {target}"
+            )
+
+        _atomic_replace_dir(temp_dir, target)
+        return BuildResult(
+            snapshot_dir=target,
+            manifest_sha256=manifest_sha,
+            codes_written=codes_written,
+            total_rows=total_rows,
+            coins_with_no_data=coins_with_no_data,
+            gap_counts=gap_counts,
+            seams=all_seams,
+            unchanged=False,
+        )
+    except Exception:
+        if temp_dir.exists():
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+
+def _top_seams(seams: list[Seam], n: int = 10) -> list[Seam]:
+    return sorted(seams, key=lambda s: abs(s.ratio - 1.0), reverse=True)[:n]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m lab.research.binance_snapshot",
+        description="Build a deterministic Binance screening-zone frozen snapshot.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    build = sub.add_parser("build", help="Build snapshot from the offline archive cache.")
+    build.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=ba.default_cache_dir(),
+        help="Binance archive cache directory",
+    )
+    build.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Snapshot directory (default: ~/.vibe-trading/runs/_snapshots/...)",
+    )
+    build.add_argument("--universe", type=Path, default=_DEFAULT_UNIVERSE)
+    build.add_argument("--symbol-map", type=Path, default=_DEFAULT_SYMBOL_MAP)
+    args = parser.parse_args(argv)
+    if args.command != "build":
+        parser.error(f"unknown command {args.command!r}")
+        return 2
+
+    try:
+        result = build_snapshot(
+            cache_dir=args.cache_dir,
+            output_dir=args.output_dir,
+            universe_path=args.universe,
+            symbol_map_path=args.symbol_map,
+        )
+    except (SnapshotError, ba.ArchiveError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if result.unchanged:
+        print("unchanged")
+    print(f"snapshot path: {result.snapshot_dir}")
+    print(f"manifest sha256: {result.manifest_sha256}")
+    print(f"codes written: {len(result.codes_written)}")
+    print(f"total rows: {result.total_rows}")
+    print(
+        "coins with no data: "
+        + (
+            ", ".join(result.coins_with_no_data)
+            if result.coins_with_no_data
+            else "(none)"
+        )
+    )
+    for code, count in sorted(result.gap_counts.items()):
+        print(f"gaps {code}: {count}")
+    top = _top_seams(result.seams, 10)
+    print(f"top seams by |ratio - 1| ({len(top)}):")
+    for s in top:
+        print(
+            f"  {s.date} {s.previous_pair}->{s.new_pair} "
+            f"ratio={repr(s.ratio)} |r-1|={repr(abs(s.ratio - 1.0))}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
