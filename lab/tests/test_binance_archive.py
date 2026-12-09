@@ -120,6 +120,10 @@ def test_download_month_range_skips_outside_months(tmp_path: Path) -> None:
     assert summary.pairs_with_no_data == []
     assert all("2018-01" not in u for u in downloaded_urls)
     assert (tmp_path / "BTCUSDT-1d-2017-11.zip").is_file()
+    assert (tmp_path / "BTCUSDT-1d-2017-11.zip.CHECKSUM").is_file()
+    listing = ba.load_pair_listing(tmp_path, "BTCUSDT")
+    assert key_in in listing.keys
+    assert key_out in listing.keys
 
 
 def test_detect_open_time_unit_ms_and_us() -> None:
@@ -231,3 +235,231 @@ def test_download_cli_network_error_via_urlopen_exit_2(
         ]
     )
     assert code == 2
+
+
+def _seed_cache(
+    cache_dir: Path,
+    *,
+    pair: str,
+    key: str,
+    payload: bytes,
+    checksum_text: str | None = None,
+    listing_keys: list[str] | None = None,
+    write_checksum: bool = True,
+) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zip_name = Path(key).name
+    zip_path = cache_dir / zip_name
+    zip_path.write_bytes(payload)
+    if write_checksum:
+        text = checksum_text or f"{hashlib.sha256(payload).hexdigest()}  {zip_name}\n"
+        ba.checksum_path_for_zip(zip_path).write_text(text, encoding="utf-8")
+    ba.save_pair_listing(
+        cache_dir,
+        pair,
+        listing_keys if listing_keys is not None else [key],
+        fetched_at_utc="2020-01-01T00:00:00Z",
+    )
+
+
+def test_offline_mode_makes_zero_fetch_calls(tmp_path: Path) -> None:
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    payload = _zip_bytes([_ms(2017, 11, 1)])
+    _seed_cache(tmp_path, pair="BTCUSDT", key=key, payload=payload)
+
+    def boom(url: str) -> bytes:  # noqa: ARG001
+        raise AssertionError(f"fetch_bytes called in offline mode: {url}")
+
+    keys = ba.list_monthly_zip_keys(
+        "BTCUSDT",
+        from_month="2017-10",
+        to_month="2017-12",
+        cache_dir=tmp_path,
+        fetch_bytes=boom,
+        offline=True,
+    )
+    assert keys == [key]
+    path, status = ba.download_zip_with_status(
+        key, tmp_path, fetch_bytes=boom, offline=True
+    )
+    assert status == "cached"
+    assert path.is_file()
+    summary = ba.verify_offline_month_range(
+        from_month="2017-10",
+        to_month="2017-12",
+        cache_dir=tmp_path,
+        pairs=["BTCUSDT"],
+    )
+    assert summary.files_verified == 1
+
+
+def test_offline_missing_listing_errors(tmp_path: Path) -> None:
+    with pytest.raises(ba.ArchiveError, match="missing listing"):
+        ba.list_monthly_zip_keys(
+            "BTCUSDT",
+            from_month="2017-10",
+            to_month="2017-12",
+            cache_dir=tmp_path,
+            offline=True,
+        )
+
+
+def test_offline_listed_month_missing_zip_errors(tmp_path: Path) -> None:
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    ba.save_pair_listing(
+        tmp_path, "BTCUSDT", [key], fetched_at_utc="2020-01-01T00:00:00Z"
+    )
+    with pytest.raises(ba.ArchiveError, match="missing zip"):
+        ba.download_zip_with_status(key, tmp_path, offline=True)
+
+
+def test_offline_missing_local_checksum_errors(tmp_path: Path) -> None:
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    payload = _zip_bytes([_ms(2017, 11, 1)])
+    _seed_cache(
+        tmp_path, pair="BTCUSDT", key=key, payload=payload, write_checksum=False
+    )
+    with pytest.raises(ba.ArchiveError, match="missing local checksum"):
+        ba.download_zip_with_status(key, tmp_path, offline=True)
+
+
+def test_offline_checksum_mismatch_errors(tmp_path: Path) -> None:
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    payload = _zip_bytes([_ms(2017, 11, 1)])
+    _seed_cache(
+        tmp_path,
+        pair="BTCUSDT",
+        key=key,
+        payload=payload,
+        checksum_text=f"{'a' * 64}  BTCUSDT-1d-2017-11.zip\n",
+    )
+    with pytest.raises(ba.ArchiveError, match="checksum mismatch"):
+        ba.download_zip_with_status(key, tmp_path, offline=True)
+
+
+def test_online_cached_zip_with_local_checksum_no_network(tmp_path: Path) -> None:
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    payload = _zip_bytes([_ms(2017, 11, 1)])
+    _seed_cache(tmp_path, pair="BTCUSDT", key=key, payload=payload)
+
+    def boom(url: str) -> bytes:  # noqa: ARG001
+        raise AssertionError(f"unexpected network call: {url}")
+
+    path, status = ba.download_zip_with_status(key, tmp_path, fetch_bytes=boom)
+    assert status == "cached"
+    assert path.name == "BTCUSDT-1d-2017-11.zip"
+
+
+def test_online_cached_zip_without_checksum_fetches_once(tmp_path: Path) -> None:
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    payload = _zip_bytes([_ms(2017, 11, 1)])
+    digest = hashlib.sha256(payload).hexdigest()
+    zip_path = tmp_path / "BTCUSDT-1d-2017-11.zip"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    zip_path.write_bytes(payload)
+    calls: list[str] = []
+
+    def fetch(url: str) -> bytes:
+        calls.append(url)
+        if url.endswith(".CHECKSUM"):
+            return f"{digest}  BTCUSDT-1d-2017-11.zip\n".encode()
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    path, status = ba.download_zip_with_status(key, tmp_path, fetch_bytes=fetch)
+    assert status == "cached"
+    assert path == zip_path
+    assert len(calls) == 1
+    assert calls[0].endswith(".CHECKSUM")
+    checksum_path = ba.checksum_path_for_zip(zip_path)
+    assert checksum_path.is_file()
+    assert digest in checksum_path.read_text(encoding="utf-8")
+
+
+def test_listing_file_stores_all_keys_and_empty(tmp_path: Path) -> None:
+    keys = [
+        "data/spot/monthly/klines/ETHUSDT/1d/ETHUSDT-1d-2017-09.zip",
+        "data/spot/monthly/klines/ETHUSDT/1d/ETHUSDT-1d-2017-11.zip",
+        "data/spot/monthly/klines/ETHUSDT/1d/ETHUSDT-1d-2018-01.zip",
+    ]
+
+    def fetch(url: str) -> bytes:  # noqa: ARG001
+        return _s3_xml(keys).encode()
+
+    filtered = ba.list_monthly_zip_keys(
+        "ETHUSDT",
+        from_month="2017-10",
+        to_month="2017-12",
+        cache_dir=tmp_path,
+        fetch_bytes=fetch,
+    )
+    assert filtered == [
+        "data/spot/monthly/klines/ETHUSDT/1d/ETHUSDT-1d-2017-11.zip",
+    ]
+    listing = ba.load_pair_listing(tmp_path, "ETHUSDT")
+    assert list(listing.keys) == sorted(keys)
+    assert listing.fetched_at_utc.endswith("Z")
+
+    def fetch_empty(url: str) -> bytes:  # noqa: ARG001
+        return _s3_xml([]).encode()
+
+    empty = ba.list_monthly_zip_keys(
+        "ZZZUSDT",
+        from_month="2017-10",
+        to_month="2017-12",
+        cache_dir=tmp_path,
+        fetch_bytes=fetch_empty,
+    )
+    assert empty == []
+    empty_listing = ba.load_pair_listing(tmp_path, "ZZZUSDT")
+    assert list(empty_listing.keys) == []
+    assert empty_listing.fetched_at_utc
+
+
+def test_btctbtc_never_generated(tmp_path: Path) -> None:
+    map_path = _tiny_map(tmp_path / "map.csv")
+    pairs = ba.pairs_for_mapped_symbol_map(map_path)
+    assert "BTCUSDT" in pairs
+    assert "BTCBTC" not in pairs
+    real_map = ba._DEFAULT_SYMBOL_MAP
+    real_pairs = ba.pairs_for_mapped_symbol_map(real_map)
+    assert "BTCBTC" not in real_pairs
+    assert "USDTUSDT" not in real_pairs
+
+
+def test_verify_offline_cli_exit_codes(tmp_path: Path) -> None:
+    map_path = _tiny_map(tmp_path / "map.csv")
+    cache = tmp_path / "cache"
+    code_missing = ba.main(
+        [
+            "verify-offline",
+            "--from",
+            "2017-10",
+            "--to",
+            "2017-12",
+            "--cache-dir",
+            str(cache),
+            "--symbol-map",
+            str(map_path),
+        ]
+    )
+    assert code_missing == 2
+
+    key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2017-11.zip"
+    payload = _zip_bytes([_ms(2017, 11, 1)])
+    _seed_cache(cache, pair="BTCUSDT", key=key, payload=payload)
+    # Map also implies no other pairs after BTCBTC skip: only BTCUSDT.
+    # Empty listing for any extra pair would fail; ensure only BTCUSDT is checked.
+    code_ok = ba.main(
+        [
+            "verify-offline",
+            "--from",
+            "2017-10",
+            "--to",
+            "2017-12",
+            "--cache-dir",
+            str(cache),
+            "--symbol-map",
+            str(map_path),
+        ]
+    )
+    assert code_ok == 0

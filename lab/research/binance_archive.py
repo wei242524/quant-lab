@@ -3,6 +3,12 @@
 Single copy used by coverage checks and snapshot builders. Fail-closed:
 empty S3 listing means no data; network errors after retries and checksum
 mismatches raise ``ArchiveError``.
+
+Cache layout under ``cache_dir``::
+
+    <PAIR>-1d-YYYY-MM.zip
+    <PAIR>-1d-YYYY-MM.zip.CHECKSUM   # raw remote checksum bytes
+    _listings/<PAIR>.json            # full monthly zip keys + fetched_at_utc
 """
 
 from __future__ import annotations
@@ -11,6 +17,8 @@ import argparse
 import csv
 import hashlib
 import io
+import json
+import os
 import re
 import sys
 import time
@@ -33,6 +41,7 @@ _LIST_PREFIX_TMPL = "data/spot/monthly/klines/{pair}/1d/"
 # Binance Vision monthly kline name: {PAIR}-1d-YYYY-MM.zip
 _MONTH_IN_KEY_RE = re.compile(r"-1d-(\d{4})-(\d{2})\.zip$")
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_LISTINGS_DIRNAME = "_listings"
 
 _MAX_RETRIES = 4
 _BACKOFF_SECONDS = (0.5, 1.0, 2.0, 4.0)
@@ -48,7 +57,7 @@ FetchBytes = Callable[[str], bytes]
 
 
 class ArchiveError(Exception):
-    """Fail-closed archive failure (network, checksum, parse)."""
+    """Fail-closed archive failure (network, checksum, parse, offline cache)."""
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,15 @@ class KlineParseResult:
 
     dates: frozenset[str]
     open_time_unit: OpenTimeUnit
+
+
+@dataclass(frozen=True)
+class PairListing:
+    """Cached S3 listing for one spot pair."""
+
+    pair: str
+    keys: tuple[str, ...]
+    fetched_at_utc: str
 
 
 def default_cache_dir() -> Path:
@@ -94,6 +112,79 @@ def default_fetch_bytes(url: str) -> bytes:
         if attempt + 1 < _MAX_RETRIES:
             time.sleep(_BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)])
     raise ArchiveError(f"network failure after retries for {url}: {last_exc}")
+
+
+def _utc_now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` via temp file + rename (crash-safe)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def checksum_path_for_zip(zip_path: Path) -> Path:
+    """Path of the cached raw ``.CHECKSUM`` file next to a zip."""
+    return Path(f"{zip_path}.CHECKSUM")
+
+
+def listing_path(cache_dir: Path, pair: str) -> Path:
+    return cache_dir / _LISTINGS_DIRNAME / f"{pair}.json"
+
+
+def load_pair_listing(cache_dir: Path, pair: str) -> PairListing:
+    """Load a stored listing; missing/invalid files raise ArchiveError."""
+    path = listing_path(cache_dir, pair)
+    if not path.is_file():
+        raise ArchiveError(f"offline: missing listing for {pair}: {path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ArchiveError(f"offline: invalid listing for {pair}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ArchiveError(f"offline: invalid listing for {pair}: not an object")
+    keys_raw = payload.get("keys")
+    fetched = payload.get("fetched_at_utc")
+    if not isinstance(keys_raw, list) or not all(isinstance(k, str) for k in keys_raw):
+        raise ArchiveError(f"offline: invalid listing keys for {pair}")
+    if not isinstance(fetched, str) or not fetched.strip():
+        raise ArchiveError(f"offline: invalid fetched_at_utc for {pair}")
+    return PairListing(
+        pair=str(payload.get("pair") or pair),
+        keys=tuple(keys_raw),
+        fetched_at_utc=fetched.strip(),
+    )
+
+
+def save_pair_listing(
+    cache_dir: Path,
+    pair: str,
+    keys: Iterable[str],
+    *,
+    fetched_at_utc: str | None = None,
+) -> Path:
+    """Atomically store the full monthly-zip listing for ``pair``."""
+    path = listing_path(cache_dir, pair)
+    unique_keys = sorted(set(keys))
+    body = {
+        "pair": pair,
+        "fetched_at_utc": fetched_at_utc or _utc_now_iso(),
+        "keys": unique_keys,
+    }
+    _atomic_write_text(path, json.dumps(body, indent=2, sort_keys=True) + "\n")
+    return path
 
 
 def _strip_s3_xmlns(xml_text: str) -> str:
@@ -151,17 +242,8 @@ def filter_keys_to_month_range(
     return sorted(set(kept))
 
 
-def list_monthly_zip_keys(
-    pair: str,
-    *,
-    from_month: str,
-    to_month: str,
-    fetch_bytes: FetchBytes = default_fetch_bytes,
-) -> list[str]:
-    """List monthly 1d kline .zip keys for a spot pair (empty = no data).
-
-    Only months inside ``from_month``..``to_month`` (inclusive) are returned.
-    """
+def _fetch_all_monthly_zip_keys(pair: str, fetch_bytes: FetchBytes) -> list[str]:
+    """List every monthly 1d kline .zip key for a pair from the network."""
     prefix = _LIST_PREFIX_TMPL.format(pair=pair)
     marker: str | None = None
     all_keys: list[str] = []
@@ -180,7 +262,43 @@ def list_monthly_zip_keys(
         if not next_marker:
             raise ArchiveError(f"S3 listing truncated without marker for {pair}")
         marker = next_marker
-    return filter_keys_to_month_range(all_keys, from_month, to_month)
+    return sorted(set(all_keys))
+
+
+def list_monthly_zip_keys(
+    pair: str,
+    *,
+    from_month: str,
+    to_month: str,
+    cache_dir: Path | None = None,
+    fetch_bytes: FetchBytes | None = None,
+    offline: bool = False,
+) -> list[str]:
+    """List monthly 1d kline .zip keys for a spot pair (empty = no data).
+
+    Only months inside ``from_month``..``to_month`` (inclusive) are returned.
+
+    Online (default): always lists from the network. When ``cache_dir`` is set,
+    the full (unfiltered) key list is stored under ``_listings/<PAIR>.json``.
+
+    Offline: never calls the network; requires a stored listing under ``cache_dir``.
+    """
+    start = parse_month(from_month, label="from_month")
+    end = parse_month(to_month, label="to_month")
+    if start > end:
+        raise ValueError(f"from_month {start} is after to_month {end}")
+
+    if offline:
+        if cache_dir is None:
+            raise ArchiveError("offline listing requires cache_dir")
+        listing = load_pair_listing(cache_dir, pair)
+        return filter_keys_to_month_range(listing.keys, start, end)
+
+    fetch = fetch_bytes or default_fetch_bytes
+    all_keys = _fetch_all_monthly_zip_keys(pair, fetch)
+    if cache_dir is not None:
+        save_pair_listing(cache_dir, pair, all_keys)
+    return filter_keys_to_month_range(all_keys, start, end)
 
 
 def parse_checksum_file(text: str, zip_name: str) -> str:
@@ -196,14 +314,25 @@ def parse_checksum_file(text: str, zip_name: str) -> str:
     raise ArchiveError(f"could not parse CHECKSUM for {zip_name}")
 
 
+def _verify_zip_digest(zip_path: Path, expected: str, zip_name: str) -> None:
+    digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    if digest != expected:
+        raise ArchiveError(
+            f"checksum mismatch for {zip_name}: expected {expected}, got {digest}"
+        )
+
+
 def download_zip_verified(
     key: str,
     cache_dir: Path,
     *,
-    fetch_bytes: FetchBytes = default_fetch_bytes,
+    fetch_bytes: FetchBytes | None = None,
+    offline: bool = False,
 ) -> Path:
     """Download a monthly zip + CHECKSUM, verify sha256, cache under cache_dir."""
-    path, _status = download_zip_with_status(key, cache_dir, fetch_bytes=fetch_bytes)
+    path, _status = download_zip_with_status(
+        key, cache_dir, fetch_bytes=fetch_bytes, offline=offline
+    )
     return path
 
 
@@ -211,32 +340,76 @@ def download_zip_with_status(
     key: str,
     cache_dir: Path,
     *,
-    fetch_bytes: FetchBytes = default_fetch_bytes,
+    fetch_bytes: FetchBytes | None = None,
+    offline: bool = False,
 ) -> tuple[Path, Literal["cached", "downloaded"]]:
-    """Like ``download_zip_verified``, also reporting whether the zip was already cached."""
+    """Ensure a verified monthly zip is in ``cache_dir``; report cache vs download.
+
+    Online: prefer local zip + local checksum (no network). If the zip is cached
+    without a local checksum, fetch the remote checksum once, verify, and store
+    it. Otherwise download zip + checksum.
+
+    Offline: never calls ``fetch_bytes``. Missing zip/checksum or mismatch raise.
+    """
     zip_name = Path(key).name
     dest = cache_dir / zip_name
-    checksum_url = f"{_DATA_BASE}/{key}.CHECKSUM"
-    zip_url = f"{_DATA_BASE}/{key}"
+    checksum_dest = checksum_path_for_zip(dest)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    expected = parse_checksum_file(
-        fetch_bytes(checksum_url).decode("utf-8", errors="replace"),
-        zip_name,
-    )
-    if dest.is_file():
+    if offline:
+        if not dest.is_file():
+            raise ArchiveError(f"offline: missing zip for {zip_name}: {dest}")
+        if not checksum_dest.is_file():
+            raise ArchiveError(
+                f"offline: missing local checksum for {zip_name}: {checksum_dest}"
+            )
+        expected = parse_checksum_file(
+            checksum_dest.read_text(encoding="utf-8", errors="replace"),
+            zip_name,
+        )
+        _verify_zip_digest(dest, expected, zip_name)
+        return dest, "cached"
+
+    fetch = fetch_bytes or default_fetch_bytes
+    checksum_url = f"{_DATA_BASE}/{key}.CHECKSUM"
+    zip_url = f"{_DATA_BASE}/{key}"
+
+    if dest.is_file() and checksum_dest.is_file():
+        expected = parse_checksum_file(
+            checksum_dest.read_text(encoding="utf-8", errors="replace"),
+            zip_name,
+        )
         digest = hashlib.sha256(dest.read_bytes()).hexdigest()
         if digest == expected:
             return dest, "cached"
         dest.unlink()
+        checksum_dest.unlink(missing_ok=True)
 
-    payload = fetch_bytes(zip_url)
+    if dest.is_file() and not checksum_dest.is_file():
+        checksum_bytes = fetch(checksum_url)
+        expected = parse_checksum_file(
+            checksum_bytes.decode("utf-8", errors="replace"),
+            zip_name,
+        )
+        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+        if digest == expected:
+            _atomic_write_bytes(checksum_dest, checksum_bytes)
+            return dest, "cached"
+        dest.unlink()
+
+    checksum_bytes = fetch(checksum_url)
+    expected = parse_checksum_file(
+        checksum_bytes.decode("utf-8", errors="replace"),
+        zip_name,
+    )
+    payload = fetch(zip_url)
     digest = hashlib.sha256(payload).hexdigest()
     if digest != expected:
         raise ArchiveError(
             f"checksum mismatch for {zip_name}: expected {expected}, got {digest}"
         )
-    dest.write_bytes(payload)
+    _atomic_write_bytes(dest, payload)
+    _atomic_write_bytes(checksum_dest, checksum_bytes)
     return dest, "downloaded"
 
 
@@ -305,7 +478,8 @@ def parse_monthly_kline_zip(zip_path: Path) -> KlineParseResult:
 def pairs_for_mapped_symbol_map(symbol_map_path: Path = _DEFAULT_SYMBOL_MAP) -> list[str]:
     """Return sorted unique {base}USDT / {base}BTC pairs for mapped map rows, plus BTCUSDT.
 
-    Reads ``status`` / ``binance_base`` columns only (no full map validation).
+    Skips pairs whose quote equals the base (e.g. BTCBTC). Reads ``status`` /
+    ``binance_base`` columns only (no full map validation).
     """
     pairs: set[str] = set()
     with symbol_map_path.open(encoding="utf-8", newline="") as fh:
@@ -322,8 +496,10 @@ def pairs_for_mapped_symbol_map(symbol_map_path: Path = _DEFAULT_SYMBOL_MAP) -> 
             base = (row.get("binance_base") or "").strip().upper()
             if not base:
                 continue
-            pairs.add(f"{base}USDT")
-            pairs.add(f"{base}BTC")
+            for quote in ("USDT", "BTC"):
+                if base == quote:
+                    continue
+                pairs.add(f"{base}{quote}")
     pairs.add("BTCUSDT")
     return sorted(pairs)
 
@@ -336,24 +512,38 @@ class DownloadSummary:
     pairs_with_no_data: list[str]
 
 
+@dataclass
+class VerifyOfflineSummary:
+    pairs_checked: int
+    files_verified: int
+    pairs_with_no_data: list[str]
+
+
 def download_month_range(
     *,
     from_month: str,
     to_month: str,
     cache_dir: Path,
     pairs: Iterable[str],
-    fetch_bytes: FetchBytes = default_fetch_bytes,
+    fetch_bytes: FetchBytes | None = None,
+    offline: bool = False,
 ) -> DownloadSummary:
     """List and download monthly zips for ``pairs`` in ``from_month``..``to_month``."""
     start = parse_month(from_month, label="from_month")
     end = parse_month(to_month, label="to_month")
+    fetch = None if offline else (fetch_bytes or default_fetch_bytes)
     downloaded = 0
     cached = 0
     listed = 0
     no_data: list[str] = []
     for pair in pairs:
         keys = list_monthly_zip_keys(
-            pair, from_month=start, to_month=end, fetch_bytes=fetch_bytes
+            pair,
+            from_month=start,
+            to_month=end,
+            cache_dir=cache_dir,
+            fetch_bytes=fetch,
+            offline=offline,
         )
         listed += 1
         if not keys:
@@ -361,7 +551,10 @@ def download_month_range(
             continue
         for key in keys:
             _path, status = download_zip_with_status(
-                key, cache_dir, fetch_bytes=fetch_bytes
+                key,
+                cache_dir,
+                fetch_bytes=fetch,
+                offline=offline,
             )
             if status == "cached":
                 cached += 1
@@ -371,6 +564,41 @@ def download_month_range(
         pairs_listed=listed,
         files_downloaded=downloaded,
         files_already_cached=cached,
+        pairs_with_no_data=no_data,
+    )
+
+
+def verify_offline_month_range(
+    *,
+    from_month: str,
+    to_month: str,
+    cache_dir: Path,
+    pairs: Iterable[str],
+) -> VerifyOfflineSummary:
+    """Offline-only: confirm listings, zips and local checksums for the range."""
+    start = parse_month(from_month, label="from_month")
+    end = parse_month(to_month, label="to_month")
+    checked = 0
+    verified = 0
+    no_data: list[str] = []
+    for pair in pairs:
+        keys = list_monthly_zip_keys(
+            pair,
+            from_month=start,
+            to_month=end,
+            cache_dir=cache_dir,
+            offline=True,
+        )
+        checked += 1
+        if not keys:
+            no_data.append(pair)
+            continue
+        for key in keys:
+            download_zip_with_status(key, cache_dir, offline=True)
+            verified += 1
+    return VerifyOfflineSummary(
+        pairs_checked=checked,
+        files_verified=verified,
         pairs_with_no_data=no_data,
     )
 
@@ -396,32 +624,69 @@ def main(argv: list[str] | None = None) -> int:
         help="Symbol map CSV (mapped rows define pairs)",
     )
 
+    vo = sub.add_parser(
+        "verify-offline",
+        help="Verify cached zips/checksums/listings with no network access.",
+    )
+    vo.add_argument("--from", dest="from_month", required=True, help="YYYY-MM inclusive")
+    vo.add_argument("--to", dest="to_month", required=True, help="YYYY-MM inclusive")
+    vo.add_argument("--cache-dir", type=Path, default=_DEFAULT_CACHE)
+    vo.add_argument(
+        "--symbol-map",
+        type=Path,
+        default=_DEFAULT_SYMBOL_MAP,
+        help="Symbol map CSV (mapped rows define pairs)",
+    )
+
     args = parser.parse_args(argv)
-    if args.command != "download":
-        parser.error(f"unknown command {args.command!r}")
-        return 2
 
     try:
         pairs = pairs_for_mapped_symbol_map(args.symbol_map)
-        summary = download_month_range(
-            from_month=args.from_month,
-            to_month=args.to_month,
-            cache_dir=args.cache_dir,
-            pairs=pairs,
-            fetch_bytes=default_fetch_bytes,
-        )
+        if args.command == "download":
+            summary = download_month_range(
+                from_month=args.from_month,
+                to_month=args.to_month,
+                cache_dir=args.cache_dir,
+                pairs=pairs,
+                fetch_bytes=default_fetch_bytes,
+                offline=False,
+            )
+            print(f"pairs listed: {summary.pairs_listed}")
+            print(f"files downloaded: {summary.files_downloaded}")
+            print(f"files already cached: {summary.files_already_cached}")
+            print(
+                "pairs with no data in the range: "
+                + (
+                    ", ".join(summary.pairs_with_no_data)
+                    if summary.pairs_with_no_data
+                    else "(none)"
+                )
+            )
+            return 0
+        if args.command == "verify-offline":
+            summary = verify_offline_month_range(
+                from_month=args.from_month,
+                to_month=args.to_month,
+                cache_dir=args.cache_dir,
+                pairs=pairs,
+            )
+            print(f"pairs checked: {summary.pairs_checked}")
+            print(f"files verified: {summary.files_verified}")
+            print(
+                "pairs with no data in the range: "
+                + (
+                    ", ".join(summary.pairs_with_no_data)
+                    if summary.pairs_with_no_data
+                    else "(none)"
+                )
+            )
+            return 0
     except (ArchiveError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    print(f"pairs listed: {summary.pairs_listed}")
-    print(f"files downloaded: {summary.files_downloaded}")
-    print(f"files already cached: {summary.files_already_cached}")
-    print(
-        "pairs with no data in the range: "
-        + (", ".join(summary.pairs_with_no_data) if summary.pairs_with_no_data else "(none)")
-    )
-    return 0
+    parser.error(f"unknown command {args.command!r}")
+    return 2
 
 
 if __name__ == "__main__":

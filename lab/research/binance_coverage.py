@@ -302,17 +302,20 @@ def list_monthly_zip_keys(
     pair: str,
     *,
     fetch_bytes: FetchBytes = default_fetch_bytes,
+    cache_dir: Path | None = None,
 ) -> list[str]:
     """List monthly 1d kline .zip keys for a spot pair (empty = no data).
 
     Only months inside the evaluation window (``WINDOW_START`` .. ``WINDOW_END``)
     are returned; later archive months (e.g. 2025 microsecond era) are ignored.
+    When ``cache_dir`` is set, the full remote listing is stored for offline use.
     """
     try:
         return ba.list_monthly_zip_keys(
             pair,
             from_month=_WINDOW_MONTH_START,
             to_month=_WINDOW_MONTH_END,
+            cache_dir=cache_dir,
             fetch_bytes=fetch_bytes,
         )
     except ArchiveError as exc:
@@ -399,7 +402,9 @@ def collect_coin_dates(
 ) -> tuple[set[str], list[str]]:
     """Union daily dates and list of pairs that contributed at least one day."""
     list_fn = list_keys or (
-        lambda pair: list_monthly_zip_keys(pair, fetch_bytes=fetch_bytes)
+        lambda pair: list_monthly_zip_keys(
+            pair, fetch_bytes=fetch_bytes, cache_dir=cache_dir
+        )
     )
     dl_fn = download_zip or (
         lambda key, cdir: download_zip_verified(
