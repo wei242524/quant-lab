@@ -249,12 +249,16 @@ def test_usdt_preferred_and_btc_conversion_math(tmp_path: Path) -> None:
         repr(1.05),
         repr(7.0),
     ]
-    # Day 3 conversion
-    assert by_date["2018-01-03"][1] == repr(0.2 * 10.0)
-    assert by_date["2018-01-03"][2] == repr(0.21 * 11.0)
-    assert by_date["2018-01-03"][3] == repr(0.19 * 9.0)
-    assert by_date["2018-01-03"][4] == repr(0.205 * 10.5)
+    # Day 3 conversion (high/low = max/min of converted open/close)
+    conv_open = 0.2 * 10.0
+    conv_close = 0.205 * 10.5
+    assert by_date["2018-01-03"][1] == repr(conv_open)
+    assert by_date["2018-01-03"][2] == repr(max(conv_open, conv_close))
+    assert by_date["2018-01-03"][3] == repr(min(conv_open, conv_close))
+    assert by_date["2018-01-03"][4] == repr(conv_close)
     assert by_date["2018-01-03"][5] == repr(3.0 * 10.5)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["provenance"]["converted_high_low"] == bs._CONVERTED_HIGH_LOW_NOTE
 
     # Preference: add USDT on day 3 and rebuild into a new dir
     out2 = tmp_path / "snap2"
@@ -972,7 +976,7 @@ def _write_spin_off_actions(path: Path) -> Path:
     path.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-15,2018-11-17,2018-11-17,BCHABCUSDT,BCHSVUSDT,"
+        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,"
         '"1:1 credit; test note"\n',
         encoding="utf-8",
     )
@@ -1170,7 +1174,7 @@ def test_spin_off_missing_or_first_bar_reference_errors(tmp_path: Path) -> None:
     bad_ref.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-15,2018-11-16,2018-11-16,BCHABCUSDT,BCHSVUSDT,note\n",
+        "BCH,spin_off,2018-11-15,2018-11-16,BCHABCUSDT,BCHSVUSDT,note\n",
         encoding="utf-8",
     )
     with pytest.raises(bs.SnapshotError, match="first bar"):
@@ -1188,7 +1192,7 @@ def test_spin_off_missing_or_first_bar_reference_errors(tmp_path: Path) -> None:
     missing.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-15,2018-11-17,2018-11-17,BCHABCUSDT,MISSINGUSDT,note\n",
+        "BCH,spin_off,2018-11-15,2018-11-17,BCHABCUSDT,MISSINGUSDT,note\n",
         encoding="utf-8",
     )
     _save_listing(cache, "MISSINGUSDT", [], listed_before_range=False)
@@ -1247,7 +1251,7 @@ def test_two_spin_offs_multiply_and_mixed_bar_removed(tmp_path: Path) -> None:
     )
     _save_listing(cache, "BTCUSDT", [btc_key], listed_before_range=True)
 
-    # AAAUSDT continuous; first spin removes 11-15; second adjusts from 11-18.
+    # AAAUSDT continuous; first spin removes 11-15; second removes 11-18.
     aaa_key = _write_month_zip(
         cache,
         "AAAUSDT",
@@ -1296,8 +1300,8 @@ def test_two_spin_offs_multiply_and_mixed_bar_removed(tmp_path: Path) -> None:
     actions.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "AAA,spin_off,2020-11-14,2020-11-16,2020-11-16,AAAUSDT,AAA1USDT,first\n"
-        "AAA,spin_off,2020-11-17,2020-11-18,2020-11-19,AAAUSDT,AAA2BUSD,second\n",
+        "AAA,spin_off,2020-11-14,2020-11-16,AAAUSDT,AAA1USDT,first\n"
+        "AAA,spin_off,2020-11-17,2020-11-19,AAAUSDT,AAA2BUSD,second\n",
         encoding="utf-8",
     )
 
@@ -1312,13 +1316,14 @@ def test_two_spin_offs_multiply_and_mixed_bar_removed(tmp_path: Path) -> None:
     )
     lines = (out / "frames" / "AAA-USDT.csv").read_text(encoding="utf-8").splitlines()
     by_date = {ln.split(",")[0]: [float(x) for x in ln.split(",")[1:5]] for ln in lines[1:]}
-    assert "2020-11-15" not in by_date  # mixed bar removed
+    assert "2020-11-15" not in by_date  # mixed bar removed (first action)
+    assert "2020-11-18" not in by_date  # mixed bar removed (second action)
     factor1 = (100.0 + 20.0) / 100.0  # AAAUSDT + AAA1USDT opens on 2020-11-16
     factor2 = (100.0 + 25.0) / 100.0  # AAAUSDT + AAA2BUSD opens on 2020-11-19
-    # 11-16..11-17: only factor1; 11-18+: factor1 * factor2
+    # 11-16..11-17: only factor1; 11-19+: factor1 * factor2
     assert by_date["2020-11-16"][0] == pytest.approx(100.0 * factor1)
     assert by_date["2020-11-17"][0] == pytest.approx(100.0 * factor1)
-    assert by_date["2020-11-18"][0] == pytest.approx(100.0 * factor1 * factor2)
+    assert by_date["2020-11-19"][0] == pytest.approx(100.0 * factor1 * factor2)
     assert by_date["2020-11-20"][0] == pytest.approx(100.0 * factor1 * factor2)
 
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -1327,7 +1332,12 @@ def test_two_spin_offs_multiply_and_mixed_bar_removed(tmp_path: Path) -> None:
         m["date"] == "2020-11-15" and m["reason"] == "corporate_action_mixed_bar"
         for m in mixed
     )
+    assert any(
+        m["date"] == "2020-11-18" and m["reason"] == "corporate_action_mixed_bar"
+        for m in mixed
+    )
     assert "2020-11-15" in manifest["provenance"]["gaps"]["AAA-USDT"]
+    assert "2020-11-18" in manifest["provenance"]["gaps"]["AAA-USDT"]
     quotes = {a["spun_off_quote"] for a in manifest["provenance"]["corporate_actions"] if a["kind"] == "spin_off"}
     assert quotes == {"USDT", "BUSD"}
 
@@ -1337,10 +1347,10 @@ def test_spin_off_invalid_date_order_errors(tmp_path: Path) -> None:
     path.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,spin_off,2018-11-17,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,note\n",
+        "BCH,spin_off,2018-11-17,2018-11-15,BCHABCUSDT,BCHSVUSDT,note\n",
         encoding="utf-8",
     )
-    with pytest.raises(bs.SnapshotError, match="last_pre_date < adjust_from_date"):
+    with pytest.raises(bs.SnapshotError, match="last_pre_date < reference_date"):
         bs.load_corporate_actions(path, known_symbols={"BCH"})
 
 
@@ -1388,7 +1398,7 @@ def test_record_only_no_price_change_and_in_provenance(tmp_path: Path) -> None:
     actions.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        'ETH,record_only,2018-01-01,,,,,"ETHW note only"\n',
+        'ETH,record_only,2018-01-01,,,,"ETHW note only"\n',
         encoding="utf-8",
     )
 
@@ -1436,8 +1446,82 @@ def test_record_only_and_unknown_kind_validation(tmp_path: Path) -> None:
     bad_kind.write_text(
         ",".join(bs._CORPORATE_ACTIONS_HEADER)
         + "\n"
-        "BCH,split,2018-11-15,2018-11-17,2018-11-17,BCHABCUSDT,BCHSVUSDT,note\n",
+        "BCH,split,2018-11-15,2018-11-17,BCHABCUSDT,BCHSVUSDT,note\n",
         encoding="utf-8",
     )
     with pytest.raises(bs.SnapshotError, match="spin_off' or 'record_only"):
         bs.load_corporate_actions(bad_kind, known_symbols=known)
+
+
+def test_duplicate_utc_day_in_zip_errors(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    day = (2018, 1, 1)
+    line = _bar_line(day, o=1.0, h=1.0, low=1.0, c=1.0, quote_vol=1.0)
+    key = _write_month_zip(cache, "BTCUSDT", 2018, 1, [line, line])
+    zip_path = cache / Path(key).name
+    with pytest.raises(bs.SnapshotError, match="duplicate UTC day 2018-01-01"):
+        bs._parse_kline_zip(
+            zip_path, cutoff_utc=datetime(2023, 1, 1, tzinfo=timezone.utc)
+        )
+
+
+def test_seam_includes_previous_date(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days, price=10.0)
+    old_key = _write_month_zip(
+        cache,
+        "OLDUSDT",
+        2018,
+        1,
+        [
+            _bar_line((2018, 1, 1), o=1.0, h=1.2, low=0.9, c=1.0, quote_vol=1.0),
+            _bar_line((2018, 1, 2), o=1.0, h=2.1, low=0.9, c=2.0, quote_vol=1.0),
+        ],
+    )
+    new_key = _write_month_zip(
+        cache,
+        "NEWUSDT",
+        2018,
+        1,
+        [
+            _bar_line((2018, 1, 3), o=3.0, h=3.0, low=3.0, c=3.0, quote_vol=1.0),
+            _bar_line((2018, 1, 4), o=3.0, h=3.0, low=3.0, c=3.0, quote_vol=1.0),
+            _bar_line((2018, 1, 5), o=3.0, h=3.0, low=3.0, c=3.0, quote_vol=1.0),
+        ],
+    )
+    for pair, keys in [("OLDUSDT", [old_key]), ("OLDBTC", []), ("NEWUSDT", [new_key]), ("NEWBTC", [])]:
+        _save_listing(cache, pair, keys)
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (9, "Coin", "COIN")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        [
+            "1,BTC,Bitcoin,BTC,,,mapped,ok",
+            "9,COIN,Coin,OLD,2018-01-01,2018-01-02,mapped,ok",
+            "9,COIN,Coin,NEW,2018-01-03,,mapped,ok",
+        ],
+    )
+    result = bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    seam = next(
+        s
+        for s in result.seams
+        if (s.previous_pair, s.new_pair, s.date) == ("OLDUSDT", "NEWUSDT", "2018-01-03")
+    )
+    assert seam.previous_date == "2018-01-02"
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    mseam = next(
+        s
+        for s in manifest["provenance"]["seams"]
+        if s["previous_pair"] == "OLDUSDT" and s["date"] == "2018-01-03"
+    )
+    assert mseam["previous_date"] == "2018-01-02"

@@ -765,6 +765,58 @@ def test_halts_labels_and_1h_listings_leave_1d_untouched(
     assert not (cache_root / "_listings" / "ETHUSDT.json").exists()
 
 
+def test_hard_check_large_seam_requires_matching_corporate_action(
+    tmp_path: Path,
+) -> None:
+    snap = _clean_snapshot(tmp_path)
+    manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+    manifest["provenance"]["source_segments"]["COIN-USDT"] = [
+        {
+            "pair": "OLDUSDT",
+            "converted": False,
+            "first_date": "2018-01-01",
+            "last_date": "2018-01-02",
+        },
+        {
+            "pair": "NEWUSDT",
+            "converted": False,
+            "first_date": "2018-01-03",
+            "last_date": "2018-01-05",
+        },
+    ]
+    large_seam = {
+        "date": "2018-01-03",
+        "previous_date": "2018-01-02",
+        "previous_pair": "OLDUSDT",
+        "new_pair": "NEWUSDT",
+        "previous_close": 1.0,
+        "new_open": 0.8,
+        "ratio": 0.8,
+    }
+    manifest["provenance"]["seams"] = [large_seam]
+    (snap / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    violations = sa.hard_check_snapshot(snap, policy=_policy())
+    assert any(v.where.startswith("seam:2018-01-03:") for v in violations)
+
+    manifest["provenance"]["corporate_actions"] = [
+        {
+            "cmc_symbol": "COIN",
+            "kind": "record_only",
+            "last_pre_date": "2018-01-02",
+            "reference_date": "",
+            "kept_pair": "",
+            "spun_off_pair": "",
+            "note": "documented seam",
+        }
+    ]
+    (snap / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    assert sa.hard_check_snapshot(snap, policy=_policy()) == []
+
+
 def test_audit_prints_corporate_action_mixed_bars(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

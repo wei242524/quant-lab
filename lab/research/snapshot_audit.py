@@ -55,6 +55,7 @@ _OKX_HISTORY_DOCS = (
     "https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history"
 )
 _DIFF_FLAG = 0.03
+_SEAM_RATIO_FLAG = 0.03
 
 _DEFAULT_OKX_INSTIDS = Path(__file__).resolve().parent / "okx_instids.csv"
 
@@ -346,6 +347,77 @@ def hard_check_snapshot(
                 if bdates != sorted(bdates):
                     violations.append(Violation("benchmark", "dates not ascending"))
 
+    violations.extend(_hard_check_large_seams(manifest))
+    return violations
+
+
+def _cmc_for_seam_pairs(
+    previous_pair: str,
+    new_pair: str,
+    source_segments: dict,
+) -> str | None:
+    """Return cmc_symbol for a seam from source_segments pair membership."""
+    for code, segs in source_segments.items():
+        if not isinstance(segs, list):
+            continue
+        pairs = {
+            str(seg.get("pair") or "")
+            for seg in segs
+            if isinstance(seg, dict)
+        }
+        if previous_pair in pairs or new_pair in pairs:
+            return str(code).removesuffix("-USDT")
+    return None
+
+
+def _hard_check_large_seams(manifest: dict) -> list[Violation]:
+    """Flag |ratio-1| > 3% seams without a matching corporate_actions row."""
+    provenance = manifest.get("provenance") or {}
+    if not isinstance(provenance, dict):
+        return []
+    seams = provenance.get("seams") or []
+    actions = provenance.get("corporate_actions") or []
+    segments = provenance.get("source_segments") or {}
+    if not isinstance(seams, list) or not isinstance(actions, list):
+        return []
+    if not isinstance(segments, dict):
+        segments = {}
+
+    violations: list[Violation] = []
+    for seam in seams:
+        if not isinstance(seam, dict):
+            continue
+        try:
+            ratio = float(seam.get("ratio"))
+        except (TypeError, ValueError):
+            continue
+        if abs(ratio - 1.0) <= _SEAM_RATIO_FLAG:
+            continue
+        prev_date = seam.get("previous_date") or ""
+        seam_date = seam.get("date") or ""
+        prev_pair = str(seam.get("previous_pair") or "")
+        new_pair = str(seam.get("new_pair") or "")
+        cmc = _cmc_for_seam_pairs(prev_pair, new_pair, segments)
+        matched = False
+        if cmc and prev_date and seam_date:
+            for action in actions:
+                if not isinstance(action, dict):
+                    continue
+                if (action.get("cmc_symbol") or "").upper() != cmc.upper():
+                    continue
+                last_pre = action.get("last_pre_date") or ""
+                if prev_date <= last_pre < seam_date:
+                    matched = True
+                    break
+        if not matched:
+            violations.append(
+                Violation(
+                    f"seam:{seam_date}:{prev_pair}->{new_pair}",
+                    f"|ratio-1|={abs(ratio - 1.0)!r} exceeds {_SEAM_RATIO_FLAG} "
+                    f"without matching corporate_actions row "
+                    f"(need cmc={cmc!r} with previous_date<=last_pre_date<date)",
+                )
+            )
     return violations
 
 
