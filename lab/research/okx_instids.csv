@@ -1,0 +1,13 @@
+cmc_symbol,okx_inst_id,evidence
+BTC,BTC-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried BTC-USDT)"
+XRP,XRP-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried XRP-USDT)"
+ETH,ETH-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried ETH-USDT)"
+BCH,BCH-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried BCH-USDT)"
+ADA,ADA-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried ADA-USDT)"
+LTC,LTC-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried LTC-USDT)"
+XLM,XLM-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried XLM-USDT)"
+NEO,NEO-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried NEO-USDT)"
+QTUM,QTUM-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried QTUM-USDT)"
+TRX,TRX-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried TRX-USDT)"
+ETC,ETC-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried ETC-USDT)"
+LSK,LSK-USDT,"returned daily data in the 2026-12-07 OKX coverage probe (okx_coverage.py:100 queried LSK-USDT)"
