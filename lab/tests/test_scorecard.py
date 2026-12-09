@@ -46,7 +46,7 @@ def _write_config(run_dir: Path) -> None:
     (run_dir / "config.json").write_text(
         json.dumps(
             {
-                "source": "okx",
+                "source": SCREENING.source,
                 "codes": ["BTC-USDT"],
                 "start_date": "2017-10-10",
                 "end_date": "2022-12-30",
@@ -59,6 +59,7 @@ def _write_config(run_dir: Path) -> None:
                 "slippage": 0.0,
                 "benchmark": "BTC-USDT",
                 "position_adjustment": "hold",
+                "frozen_data_manifest": SCREENING.snapshot_manifest,
             }
         ),
         encoding="utf-8",

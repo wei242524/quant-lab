@@ -61,7 +61,8 @@ def _write_run(
     config: dict = {
         "interval": interval,
         "codes": ["BTC-USDT"],
-        "source": "okx",
+        "source": SCREENING.source,
+        "frozen_data_manifest": SCREENING.snapshot_manifest,
     }
     if not omit_position_adjustment and position_adjustment is not None:
         config["position_adjustment"] = position_adjustment
@@ -192,7 +193,8 @@ def _write_two_symbol_early_end_run(
             {
                 "interval": "1D",
                 "codes": ["AAA-USDT", "BBB-USDT"],
-                "source": "okx",
+                "source": SCREENING.source,
+                "frozen_data_manifest": SCREENING.snapshot_manifest,
                 "slippage": 0.0,
                 "position_adjustment": "hold",
             }
@@ -652,3 +654,48 @@ def test_equity_last_ne_latest_symbol_last_voids(tmp_path: Path) -> None:
     assert result.passed is False
     assert "FILL_PRICE" in _codes(result)
     assert any("equity curve last timestamp" in v.message for v in result.violations)
+
+
+def test_data_source_missing_manifest_key_voids(tmp_path: Path) -> None:
+    run_dir = _write_run(
+        tmp_path,
+        extra_config={"frozen_data_manifest": SCREENING.snapshot_manifest},
+    )
+    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    del config["frozen_data_manifest"]
+    (run_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "DATA_SOURCE" in _codes(result)
+    assert any("missing frozen_data_manifest" in v.message for v in result.violations)
+
+
+def test_data_source_wrong_path_voids(tmp_path: Path) -> None:
+    run_dir = _write_run(
+        tmp_path,
+        extra_config={"frozen_data_manifest": str(tmp_path / "wrong_manifest.json")},
+    )
+    result = check_run(run_dir)
+    assert result.passed is False
+    assert "DATA_SOURCE" in _codes(result)
+    assert any("does not equal" in v.message for v in result.violations)
+
+
+def test_data_source_wrong_sha_voids(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    decoy = tmp_path / "manifest.json"
+    decoy.write_text('{"schema_version": 1}\n', encoding="utf-8")
+    policy = replace(
+        SCREENING,
+        snapshot_manifest=str(decoy),
+        snapshot_manifest_sha256="0" * 64,
+    )
+    run_dir = _write_run(
+        tmp_path / "sha",
+        extra_config={"frozen_data_manifest": str(decoy)},
+    )
+    result = check_run(run_dir, policy)
+    assert result.passed is False
+    assert "DATA_SOURCE" in _codes(result)
+    assert any("sha256=" in v.message for v in result.violations)

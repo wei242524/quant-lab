@@ -11,7 +11,11 @@ from typing import Any
 
 import pandas as pd
 
-from lab.screening.policy import SCREENING, ScreeningPolicy
+from lab.screening.policy import (
+    SCREENING,
+    ScreeningPolicy,
+    snapshot_manifest_digest,
+)
 
 _INTERVAL_LENGTHS: dict[str, timedelta] = {
     "1m": timedelta(minutes=1),
@@ -53,6 +57,7 @@ def check_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> GateResult:
     run_dir = Path(run_dir)
     violations: list[Violation] = []
     violations.extend(_check_run_status(run_dir))
+    violations.extend(_check_data_source(run_dir, policy))
     violations.extend(_check_data_cutoff(run_dir, policy))
     violations.extend(_check_no_short(run_dir, policy))
     violations.extend(_check_costs(run_dir, policy))
@@ -65,6 +70,81 @@ def check_run(run_dir: Path, policy: ScreeningPolicy = SCREENING) -> GateResult:
         passed=len(violations) == 0,
         violations=violations,
     )
+
+
+def _check_data_source(
+    run_dir: Path, policy: ScreeningPolicy
+) -> list[Violation]:
+    """Require config frozen_data_manifest path + pin (fail closed)."""
+    config_path = run_dir / "config.json"
+    try:
+        if not config_path.is_file():
+            return [
+                Violation(
+                    code="DATA_SOURCE",
+                    message="config.json is missing",
+                    detail={"path": str(config_path)},
+                )
+            ]
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if "frozen_data_manifest" not in config:
+            return [
+                Violation(
+                    code="DATA_SOURCE",
+                    message="config.json missing frozen_data_manifest",
+                    detail={"path": str(config_path)},
+                )
+            ]
+        declared = config.get("frozen_data_manifest")
+        expected = policy.snapshot_manifest
+        if declared != expected:
+            return [
+                Violation(
+                    code="DATA_SOURCE",
+                    message=(
+                        f"frozen_data_manifest={declared!r} does not equal "
+                        f"policy.snapshot_manifest={expected!r}"
+                    ),
+                    detail={
+                        "frozen_data_manifest": declared,
+                        "expected": expected,
+                    },
+                )
+            ]
+        path = Path(str(declared)).expanduser()
+        if not path.is_file():
+            return [
+                Violation(
+                    code="DATA_SOURCE",
+                    message=f"frozen_data_manifest file is missing: {path}",
+                    detail={"path": str(path)},
+                )
+            ]
+        digest = snapshot_manifest_digest(path)
+        if digest != policy.snapshot_manifest_sha256:
+            return [
+                Violation(
+                    code="DATA_SOURCE",
+                    message=(
+                        f"frozen_data_manifest sha256={digest} does not equal "
+                        f"policy pin {policy.snapshot_manifest_sha256}"
+                    ),
+                    detail={
+                        "path": str(path),
+                        "sha256": digest,
+                        "expected_sha256": policy.snapshot_manifest_sha256,
+                    },
+                )
+            ]
+        return []
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        return [
+            Violation(
+                code="DATA_SOURCE_ERROR",
+                message=f"failed to validate frozen_data_manifest: {exc}",
+                detail={"path": str(config_path), "error": type(exc).__name__},
+            )
+        ]
 
 
 def _check_position_adjustment(

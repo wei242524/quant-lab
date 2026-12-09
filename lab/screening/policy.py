@@ -2,8 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+
+
+# Frozen Binance daily snapshot (screening zone). Label ``binance`` is required
+# so annualisation stays at 365 bars/year and BTC-USDT routes to CryptoEngine
+# (see agent/backtest/metrics.py _TRADING_DAYS["binance"]=365 and
+# agent/backtest/runner.py _select_market_engine else→CryptoEngine for crypto).
+_DEFAULT_SNAPSHOT_MANIFEST = str(
+    Path.home()
+    / ".vibe-trading"
+    / "runs"
+    / "_snapshots"
+    / "binance_1d_2017-10-10_2022-12-30"
+    / "manifest.json"
+)
+# Pin of the sealed manifest.json bytes (recomputed only when the snapshot is rebuilt).
+_DEFAULT_SNAPSHOT_MANIFEST_SHA256 = (
+    "a21c41f7d3a740d0c737bdccc6985e3df48fccb07393aff0b1735a27db810e1f"
+)
 
 
 @dataclass(frozen=True)
@@ -25,13 +45,17 @@ class ScreeningPolicy:
     position_adjustment: str = "hold"
 
     # Deterministic screening-run defaults (stage 2).
-    source: str = "okx"
+    # ``binance``: CryptoEngine + calc_bars_per_year("1D","binance")==365.
+    # Price rows come only from frozen_data_manifest, never the live Binance loader.
+    source: str = "binance"
     interval: str = "1D"
-    # Daily OKX bars are stamped at the open (16:00 UTC). One calendar day
-    # before the cutoff keeps max_open + 1D <= cutoff_utc.
+    # Binance 1d bars open at 00:00 UTC. The last bar 2022-12-30 closes at
+    # 2022-12-31 00:00 UTC, which is before cutoff_utc (2023-01-01).
     end_date: str = "2022-12-30"
     default_start_date: str = "2017-10-10"
     default_evaluation_start_date: str = "2018-01-01"
+    snapshot_manifest: str = _DEFAULT_SNAPSHOT_MANIFEST
+    snapshot_manifest_sha256: str = _DEFAULT_SNAPSHOT_MANIFEST_SHA256
     initial_cash: float = 1_000_000
     min_round_trips: int = 10
     # Max distinct (strategy, codes) fingerprints allowed per idea.
@@ -50,6 +74,32 @@ class ScreeningPolicy:
 
 
 SCREENING = ScreeningPolicy()
+
+
+def snapshot_manifest_digest(path: str | Path) -> str:
+    """Return the sha256 hex digest of a manifest file's bytes."""
+    return hashlib.sha256(Path(path).expanduser().read_bytes()).hexdigest()
+
+
+def verify_snapshot_manifest(policy: ScreeningPolicy = SCREENING) -> str:
+    """Confirm the sealed manifest bytes match the policy pin.
+
+    Returns:
+        The verified sha256 hex digest.
+
+    Raises:
+        ValueError: Missing file or digest mismatch.
+    """
+    path = Path(policy.snapshot_manifest).expanduser()
+    if not path.is_file():
+        raise ValueError(f"snapshot manifest missing: {path}")
+    digest = snapshot_manifest_digest(path)
+    if digest != policy.snapshot_manifest_sha256:
+        raise ValueError(
+            f"snapshot manifest sha256 mismatch for {path}: "
+            f"got {digest}, expected {policy.snapshot_manifest_sha256}"
+        )
+    return digest
 
 
 def resolve_idea(raw: object) -> str:

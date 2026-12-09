@@ -22,8 +22,10 @@ _KNOWN_STDOUT = "KNOWN_STDOUT_MARKER"
 _KNOWN_STDERR = "KNOWN_STDERR_MARKER"
 
 
-def test_end_date_okx_stamp_close_within_cutoff() -> None:
-    open_ts = datetime.fromisoformat(SCREENING.end_date).replace(hour=16, minute=0, second=0)
+def test_end_date_binance_stamp_close_within_cutoff() -> None:
+    open_ts = datetime.fromisoformat(SCREENING.end_date).replace(
+        hour=0, minute=0, second=0
+    )
     close_ts = open_ts + timedelta(days=1)
     assert close_ts <= SCREENING.cutoff_utc
 
@@ -38,7 +40,8 @@ def test_build_config_uses_policy_dates_and_fees() -> None:
     assert cfg["commission"] == SCREENING.fee_per_side
     assert cfg["slippage"] == 0.0
     assert cfg["benchmark"] == SCREENING.benchmark
-    assert cfg["source"] == "okx"
+    assert cfg["source"] == "binance"
+    assert cfg["frozen_data_manifest"] == SCREENING.snapshot_manifest
     assert cfg["interval"] == "1D"
     assert cfg["position_adjustment"] == SCREENING.position_adjustment
     assert cfg["position_adjustment"] == "hold"
@@ -274,6 +277,8 @@ def test_run_screening_writes_expected_files(
     assert cfg["start_date"] == SCREENING.default_start_date
     assert cfg["evaluation_start_date"] == SCREENING.default_evaluation_start_date
     assert cfg["benchmark"] == "BTC-USDT"
+    assert cfg["source"] == "binance"
+    assert cfg["frozen_data_manifest"] == SCREENING.snapshot_manifest
     assert cfg["maker_rate"] == cfg["taker_rate"] == cfg["commission"] == SCREENING.fee_per_side
 
     copied = (run_dir / "code" / "signal_engine.py").read_text(encoding="utf-8")
@@ -285,6 +290,8 @@ def test_run_screening_writes_expected_files(
     assert meta["kind"] == "test"
     assert meta["codes"] == ["BTC-USDT"]
     assert meta["end_date"] == SCREENING.end_date
+    assert meta["frozen_data_manifest"] == SCREENING.snapshot_manifest
+    assert meta["snapshot_manifest_sha256"] == SCREENING.snapshot_manifest_sha256
     assert "policy" in meta and meta["policy"]["cutoff_utc"].startswith("2023-01-01")
 
     gate_disk = json.loads((run_dir / "lab_gate.json").read_text(encoding="utf-8"))
@@ -547,7 +554,7 @@ def test_run_screening_refuses_before_create_run_dir(
 
 def test_policy_screening_defaults() -> None:
     assert isinstance(SCREENING, ScreeningPolicy)
-    assert SCREENING.source == "okx"
+    assert SCREENING.source == "binance"
     assert SCREENING.interval == "1D"
     assert SCREENING.end_date == "2022-12-30"
     assert SCREENING.default_start_date == "2017-10-10"
@@ -556,12 +563,103 @@ def test_policy_screening_defaults() -> None:
     assert SCREENING.min_round_trips == 10
     assert SCREENING.max_configs_per_idea == 3
     assert SCREENING.position_adjustment == "hold"
+    assert SCREENING.snapshot_manifest.endswith(
+        "binance_1d_2017-10-10_2022-12-30/manifest.json"
+    )
+    assert len(SCREENING.snapshot_manifest_sha256) == 64
     assert SCREENING.test_ideas == (
         "ma-cross",
         "unlabeled",
         "pipeline-rotation",
         "pipeline-rotation-ada",
     )
+
+
+def test_policy_source_binance_is_crypto_engine_and_365_bars() -> None:
+    from backtest.engines.crypto import CryptoEngine
+    from backtest.metrics import calc_bars_per_year
+    from backtest.runner import _select_market_engine
+
+    label = SCREENING.source
+    assert label == "binance"
+    engine = _select_market_engine(label, {"source": label}, ["BTC-USDT"])
+    assert isinstance(engine, CryptoEngine)
+    assert calc_bars_per_year(SCREENING.interval, label) == 365
+
+
+def test_run_screening_refuses_before_run_dir_on_manifest_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    strategy = tmp_path / "s.py"
+    strategy.write_text(_VALID_STRATEGY, encoding="utf-8")
+    runs_root = tmp_path / "runs"
+    _patch_fake_backtest(monkeypatch, runs_root)
+
+    decoy = tmp_path / "manifest.json"
+    decoy.write_text("{}", encoding="utf-8")
+    policy = replace(
+        SCREENING,
+        snapshot_manifest=str(decoy),
+        snapshot_manifest_sha256="0" * 64,
+    )
+
+    create_called = False
+
+    def should_not_create(*args, **kwargs):  # noqa: ANN002, ANN003
+        nonlocal create_called
+        create_called = True
+        raise AssertionError("must not create run dir")
+
+    monkeypatch.setattr(
+        "lab.screening.run.RunStateStore.create_run_dir", should_not_create
+    )
+
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        run_screening(
+            strategy,
+            ["BTC-USDT"],
+            idea="ma-cross",
+            policy=policy,
+            runs_dir=runs_root,
+        )
+    assert create_called is False
+    assert not runs_root.exists() or not any(runs_root.iterdir())
+
+
+def test_frozen_screening_config_never_calls_network_loaders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frozen config must not touch live loaders; poison network paths."""
+    from src.config.accessor import get_env_config
+    from src.tools.path_utils import FileRoots
+    from backtest.runner import fetch_data_map
+
+    cfg = build_config(SCREENING, ["BTC-USDT"])
+    assert cfg["frozen_data_manifest"] == SCREENING.snapshot_manifest
+
+    def boom(*_a, **_k):  # noqa: ANN002, ANN003
+        raise AssertionError("network loader must not be called")
+
+    # Live path entry points — frozen_data_manifest must never reach these.
+    monkeypatch.setattr("backtest.runner._fetch_source_data_map", boom)
+    monkeypatch.setattr("backtest.runner._get_loader", boom)
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+
+    roots = FileRoots.from_config(get_env_config().api)
+    # Only BTC from the sealed snapshot — not a full backtest.
+    slim = {
+        **cfg,
+        "codes": ["BTC-USDT"],
+        "start_date": "2022-12-01",
+        "end_date": "2022-12-30",
+    }
+    result = fetch_data_map(slim, roots=roots)
+    assert "BTC-USDT" in result.data_map
+    assert not result.data_map["BTC-USDT"].empty
 
 
 def _patch_printing_backtest(

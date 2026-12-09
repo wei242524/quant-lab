@@ -22,7 +22,12 @@ from src.tools.backtest_tool import run_backtest
 from src.tools.path_utils import FileRoots
 
 from lab.screening.gate import check_run
-from lab.screening.policy import SCREENING, ScreeningPolicy, idea_kind
+from lab.screening.policy import (
+    SCREENING,
+    ScreeningPolicy,
+    idea_kind,
+    verify_snapshot_manifest,
+)
 from lab.screening.preflight import preflight_strategy
 from lab.screening.scorecard import Scorecard, score_run, verdict_exit_code
 from lab.screening.trial_guard import TrialRefused, check_new_trial
@@ -68,6 +73,8 @@ def build_config(
         "benchmark": policy.benchmark,
         # Engine schema key (BacktestConfigSchema / BaseEngine.__init__).
         "position_adjustment": policy.position_adjustment,
+        # Sealed Binance snapshot only — never the live ``binance`` / OKX loaders.
+        "frozen_data_manifest": policy.snapshot_manifest,
     }
 
 
@@ -203,6 +210,8 @@ def run_screening(
     )
 
     config = build_config(policy, codes)
+    # Refuse before create_run_dir so a drifted/missing snapshot cannot spend a slot.
+    manifest_sha = verify_snapshot_manifest(policy)
 
     root.mkdir(parents=True, exist_ok=True)
     run_dir = RunStateStore().create_run_dir(root)
@@ -231,6 +240,8 @@ def run_screening(
             "start_date": config["start_date"],
             "evaluation_start_date": config["evaluation_start_date"],
             "end_date": config["end_date"],
+            "frozen_data_manifest": config["frozen_data_manifest"],
+            "snapshot_manifest_sha256": manifest_sha,
         }
         (run_dir / "lab_meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
