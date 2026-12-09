@@ -8,21 +8,16 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
-import io
 import re
 import sys
-import time
-import xml.etree.ElementTree as ET
-import zipfile
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Callable, Iterable
-from urllib.error import HTTPError, URLError
 from datetime import date as date_cls
 from datetime import timedelta
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from pathlib import Path
+from typing import Callable, Iterable
+
+from lab.research import binance_archive as ba
+from lab.research.binance_archive import ArchiveError, parse_s3_list_xml
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,21 +34,14 @@ _DEFAULT_UNIVERSE = _REPO_ROOT / "lab" / "data" / "cmc_top30_20171231.csv"
 _DEFAULT_OKX_COVERAGE = _REPO_ROOT / "lab" / "research" / "okx_coverage_20171231.csv"
 _DEFAULT_SYMBOL_MAP = _REPO_ROOT / "lab" / "research" / "binance_symbol_map.csv"
 _DEFAULT_OUT = _REPO_ROOT / "lab" / "research" / "binance_coverage_20171231.csv"
-_DEFAULT_CACHE = Path.home() / ".cache" / "quant-lab" / "binance"
+_DEFAULT_CACHE = ba.default_cache_dir()
 
-_S3_LIST_BASE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
-_DATA_BASE = "https://data.binance.vision"
-_LIST_PREFIX_TMPL = "data/spot/monthly/klines/{pair}/1d/"
-# Binance Vision monthly kline name: {PAIR}-1d-YYYY-MM.zip
-_MONTH_IN_KEY_RE = re.compile(r"-1d-(\d{4})-(\d{2})\.zip$")
 _WINDOW_MONTH_START = WINDOW_START[:7]  # YYYY-MM
 _WINDOW_MONTH_END = WINDOW_END[:7]
 
 _STABLECOIN_NOTE_MARKERS = ("stablecoin",)
-_MS_MIN = 10**12  # open times in this window are ~1.5e12 ms; reject us/s
-_MS_MAX = 10**14
-_MAX_RETRIES = 4
-_BACKOFF_SECONDS = (0.5, 1.0, 2.0, 4.0)
+# Retries live in binance_archive; re-export for existing tests.
+_MAX_RETRIES = ba._MAX_RETRIES
 
 _MAP_HEADER = (
     "cmc_rank",
@@ -293,70 +281,21 @@ def format_map_summary(rows: list[SymbolMapRow]) -> str:
     return " ".join(parts)
 
 
+def _void_from_archive(exc: ArchiveError) -> CoverageVoid:
+    return CoverageVoid(str(exc))
+
+
 def default_fetch_bytes(url: str) -> bytes:
-    """HTTP GET with retries on network errors and 5xx. Failures raise CoverageVoid."""
-    last_exc: BaseException | None = None
-    for attempt in range(_MAX_RETRIES):
-        try:
-            req = Request(url, headers={"User-Agent": "quant-lab-binance-coverage/1"})
-            with urlopen(req, timeout=60) as resp:  # noqa: S310 — public archive
-                return resp.read()
-        except HTTPError as exc:
-            last_exc = exc
-            if exc.code < 500:
-                raise CoverageVoid(f"HTTP {exc.code} for {url}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            last_exc = exc
-        if attempt + 1 < _MAX_RETRIES:
-            time.sleep(_BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)])
-    raise CoverageVoid(f"network failure after retries for {url}: {last_exc}")
-
-
-def _strip_s3_xmlns(xml_text: str) -> str:
-    return re.sub(r'\sxmlns="[^"]+"', "", xml_text, count=1)
-
-
-def parse_s3_list_xml(xml_text: str) -> tuple[list[str], bool, str | None]:
-    """Parse a Binance Vision S3 ListBucketResult.
-
-    Returns:
-        (keys, is_truncated, next_marker)
-    """
-    root = ET.fromstring(_strip_s3_xmlns(xml_text))
-    keys: list[str] = []
-    for contents in root.findall("Contents"):
-        key_el = contents.find("Key")
-        if key_el is not None and key_el.text:
-            keys.append(key_el.text)
-    truncated_el = root.find("IsTruncated")
-    is_truncated = (truncated_el.text or "").strip().lower() == "true"
-    next_marker: str | None = None
-    next_el = root.find("NextMarker")
-    if next_el is not None and next_el.text:
-        next_marker = next_el.text
-    elif is_truncated and keys:
-        next_marker = keys[-1]
-    return keys, is_truncated, next_marker
-
-
-def month_from_zip_key(key: str) -> str | None:
-    """Return YYYY-MM from a Binance Vision monthly kline key, or None."""
-    match = _MONTH_IN_KEY_RE.search(Path(key).name)
-    if not match:
-        return None
-    return f"{match.group(1)}-{match.group(2)}"
+    """HTTP GET with retries; ArchiveError becomes CoverageVoid."""
+    try:
+        return ba.default_fetch_bytes(url)
+    except ArchiveError as exc:
+        raise _void_from_archive(exc) from exc
 
 
 def filter_keys_to_window(keys: Iterable[str]) -> list[str]:
     """Keep only monthly zips whose YYYY-MM falls in the evaluation window."""
-    kept: list[str] = []
-    for key in keys:
-        month = month_from_zip_key(key)
-        if month is None:
-            continue
-        if _WINDOW_MONTH_START <= month <= _WINDOW_MONTH_END:
-            kept.append(key)
-    return sorted(set(kept))
+    return ba.filter_keys_to_month_range(keys, _WINDOW_MONTH_START, _WINDOW_MONTH_END)
 
 
 def list_monthly_zip_keys(
@@ -369,38 +308,15 @@ def list_monthly_zip_keys(
     Only months inside the evaluation window (``WINDOW_START`` .. ``WINDOW_END``)
     are returned; later archive months (e.g. 2025 microsecond era) are ignored.
     """
-    prefix = _LIST_PREFIX_TMPL.format(pair=pair)
-    marker: str | None = None
-    all_keys: list[str] = []
-    while True:
-        params: dict[str, str] = {"delimiter": "/", "prefix": prefix}
-        if marker:
-            params["marker"] = marker
-        url = f"{_S3_LIST_BASE}?{urlencode(params)}"
-        xml_text = fetch_bytes(url).decode("utf-8")
-        keys, truncated, next_marker = parse_s3_list_xml(xml_text)
-        for key in keys:
-            if key.endswith(".zip"):
-                all_keys.append(key)
-        if not truncated:
-            break
-        if not next_marker:
-            raise CoverageVoid(f"S3 listing truncated without marker for {pair}")
-        marker = next_marker
-    return filter_keys_to_window(all_keys)
-
-
-def _parse_checksum_file(text: str, zip_name: str) -> str:
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) >= 2 and parts[-1].endswith(zip_name):
-            return parts[0].lower()
-        if len(parts) == 1 and len(parts[0]) == 64:
-            return parts[0].lower()
-    raise CoverageVoid(f"could not parse CHECKSUM for {zip_name}")
+    try:
+        return ba.list_monthly_zip_keys(
+            pair,
+            from_month=_WINDOW_MONTH_START,
+            to_month=_WINDOW_MONTH_END,
+            fetch_bytes=fetch_bytes,
+        )
+    except ArchiveError as exc:
+        raise _void_from_archive(exc) from exc
 
 
 def download_zip_verified(
@@ -410,67 +326,24 @@ def download_zip_verified(
     fetch_bytes: FetchBytes = default_fetch_bytes,
 ) -> Path:
     """Download a monthly zip + CHECKSUM, verify sha256, cache under cache_dir."""
-    zip_name = Path(key).name
-    dest = cache_dir / zip_name
-    checksum_url = f"{_DATA_BASE}/{key}.CHECKSUM"
-    zip_url = f"{_DATA_BASE}/{key}"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    expected = _parse_checksum_file(
-        fetch_bytes(checksum_url).decode("utf-8", errors="replace"),
-        zip_name,
-    )
-    if dest.is_file():
-        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-        if digest == expected:
-            return dest
-        dest.unlink()
-
-    payload = fetch_bytes(zip_url)
-    digest = hashlib.sha256(payload).hexdigest()
-    if digest != expected:
-        raise CoverageVoid(
-            f"checksum mismatch for {zip_name}: expected {expected}, got {digest}"
-        )
-    dest.write_bytes(payload)
-    return dest
-
-
-def _open_time_to_date(open_time: int | float | str) -> str:
-    """Convert Binance kline open time to UTC YYYY-MM-DD; non-ms units -> VOID."""
     try:
-        value = int(float(open_time))
-    except (TypeError, ValueError) as exc:
-        raise CoverageVoid(f"non-numeric open time: {open_time!r}") from exc
-    if value < _MS_MIN or value > _MS_MAX:
-        raise CoverageVoid(
-            f"open time not in milliseconds for evaluation window: {value}"
-        )
-    # UTC date from ms since epoch.
-    seconds = value / 1000.0
-    # Avoid importing datetime timezone pitfalls: use time.gmtime.
-    tm = time.gmtime(seconds)
-    return f"{tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d}"
+        return ba.download_zip_verified(key, cache_dir, fetch_bytes=fetch_bytes)
+    except ArchiveError as exc:
+        raise _void_from_archive(exc) from exc
 
 
 def dates_from_monthly_zip(zip_path: Path) -> set[str]:
-    """Read open_time column from the CSV inside a Binance monthly kline zip."""
-    dates: set[str] = set()
-    with zipfile.ZipFile(zip_path) as zf:
-        names = [n for n in zf.namelist() if n.endswith(".csv")]
-        if not names:
-            raise CoverageVoid(f"no CSV inside {zip_path.name}")
-        with zf.open(names[0]) as raw:
-            text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
-            reader = csv.reader(text)
-            for row in reader:
-                if not row:
-                    continue
-                # Header row (some months) or data: open_time is column 0.
-                if row[0].strip().lower() in ("open_time", "open time"):
-                    continue
-                dates.add(_open_time_to_date(row[0]))
-    return dates
+    """Read open_time dates from a monthly kline zip; non-ms units -> VOID."""
+    try:
+        parsed = ba.parse_monthly_kline_zip(zip_path)
+    except ArchiveError as exc:
+        raise _void_from_archive(exc) from exc
+    if parsed.open_time_unit != "ms":
+        raise CoverageVoid(
+            "open time not in milliseconds for evaluation window: "
+            f"detected {parsed.open_time_unit}"
+        )
+    return set(parsed.dates)
 
 
 def _date_in_valid_window(date: str, valid_from: str, valid_to: str) -> bool:

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import importlib.util
 import io
-import sys
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -12,14 +10,8 @@ from urllib.error import URLError
 
 import pytest
 
-_MODULE_PATH = (
-    Path(__file__).resolve().parents[2] / "lab" / "research" / "binance_coverage.py"
-)
-_SPEC = importlib.util.spec_from_file_location("binance_coverage", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-bc = importlib.util.module_from_spec(_SPEC)
-sys.modules["binance_coverage"] = bc
-_SPEC.loader.exec_module(bc)
+from lab.research import binance_archive as ba
+from lab.research import binance_coverage as bc
 
 
 def _ms(year: int, month: int, day: int) -> int:
@@ -116,8 +108,8 @@ def test_network_error_after_retries_void(monkeypatch: pytest.MonkeyPatch) -> No
         count["n"] += 1
         raise URLError("simulated down")
 
-    monkeypatch.setattr(bc, "urlopen", counting_urlopen)
-    monkeypatch.setattr(bc.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(ba, "urlopen", counting_urlopen)
+    monkeypatch.setattr(ba.time, "sleep", lambda _s: None)
     with pytest.raises(bc.CoverageVoid, match="network failure"):
         bc.default_fetch_bytes("https://example.invalid/y")
     assert count["n"] == bc._MAX_RETRIES
