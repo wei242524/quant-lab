@@ -20,6 +20,7 @@ cmc_rank,cmc_symbol,coin_name,binance_base,valid_from,valid_to,status,note
 17,TRX,TRON,TRX,,,mapped,"Unambiguous ticker; dates come from archive data."
 18,NANO,Nano,XRB,,,mapped,"RaiBlocks (XRB) rebranded to Nano on 2018-01-31; included in case Binance used the old ticker. Binance listing 2018-02-02. Source: https://coinpost.jp/?p=15212"
 18,NANO,Nano,NANO,,,mapped,"Binance listed Nano on 2018-02-02. Source: https://coinpost.jp/?p=15212"
+18,NANO,Nano,XNO,,,mapped,"Nano ticker changed from NANO to XNO in early 2022. Binance archive: NANOBTC/NANOUSDT end 2022-01, XNOBTC/XNOUSDT start 2022-01. Binance.com announcement not located; other exchanges: https://www.kucoin.com/news/en-kucoin-will-update-the-ticker-of-nano-to-xno-20220206"
 19,ETC,Ethereum Classic,ETC,,,mapped,"Unambiguous ticker; dates come from archive data."
 20,BCC,BitConnect,,,,not_on_binance,"CMC BCC is BitConnect; Binance BCC was Bitcoin Cash. Source: https://www.binance.com/uk-UA/amp/support/articles/360019790191"
 21,LSK,Lisk,LSK,,,mapped,"Unambiguous ticker; dates come from archive data."

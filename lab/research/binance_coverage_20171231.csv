@@ -16,7 +16,7 @@ QTUM,Qtum,QTUMUSDT;QTUMBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
 BTG,Bitcoin Gold,BTGUSDT;BTGBTC,2018-01-01,2022-10-24,0,true,true,true,mapped
 XVG,Verge,XVGUSDT;XVGBTC,2018-01-01,2022-12-30,0,false,true,true,mapped
 TRX,TRON,TRXUSDT;TRXBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
-NANO,Nano,NANOUSDT;NANOBTC,2018-02-02,2022-01-24,0,true,false,true,mapped
+NANO,Nano,NANOUSDT;NANOBTC;XNOUSDT;XNOBTC,2018-02-02,2022-12-30,3,false,false,true,mapped
 ETC,Ethereum Classic,ETCUSDT;ETCBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
 BCC,BitConnect,,,,,false,false,true,not_on_binance
 LSK,Lisk,LSKUSDT;LSKBTC,2018-01-01,2022-12-30,0,false,true,false,mapped
