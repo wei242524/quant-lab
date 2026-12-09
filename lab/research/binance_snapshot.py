@@ -265,6 +265,39 @@ def load_pair_bars_offline(
     return bars
 
 
+def earliest_listing_month(listing_keys: Iterable[str]) -> str | None:
+    """Return the earliest YYYY-MM among monthly zip keys, or None if none."""
+    months: list[str] = []
+    for key in listing_keys:
+        month = ba.month_from_zip_key(key)
+        if month is not None:
+            months.append(month)
+    if not months:
+        return None
+    return min(months)
+
+
+def first_bar_date_for_pair(
+    *,
+    listing_keys: Iterable[str],
+    bars_in_range: dict[str, RawBar],
+    from_month: str,
+) -> str | None:
+    """Return the pair's first daily bar date when it falls in the snapshot months.
+
+    The first bar is the earliest date in the earliest listing month. If that
+    month is before ``from_month``, the first bar is outside the snapshot range
+    and this returns None (no exclusion; out-of-range zips are not read).
+    """
+    earliest = earliest_listing_month(listing_keys)
+    if earliest is None or earliest < from_month:
+        return None
+    in_month = [d for d in bars_in_range if d[:7] == earliest]
+    if not in_month:
+        return None
+    return min(in_month)
+
+
 def _candidate_rows_for_day(
     map_rows: list[SymbolMapRow], day: str
 ) -> list[SymbolMapRow]:
@@ -277,12 +310,31 @@ def _candidate_rows_for_day(
     ]
 
 
+def _bar_if_not_first(
+    pair: str,
+    day: str,
+    pair_bars: dict[str, dict[str, RawBar]],
+    first_bar_dates: dict[str, str | None],
+    excluded: list[dict[str, str]],
+) -> RawBar | None:
+    """Return the bar for ``pair`` on ``day``, or None if it is the listing-day bar."""
+    bar = pair_bars.get(pair, {}).get(day)
+    if bar is None:
+        return None
+    if first_bar_dates.get(pair) == day:
+        excluded.append({"pair": pair, "date": day})
+        return None
+    return bar
+
+
 def _build_coin_series(
     cmc_symbol: str,
     map_rows: list[SymbolMapRow],
     *,
     pair_bars: dict[str, dict[str, RawBar]],
+    first_bar_dates: dict[str, str | None],
     days: list[str],
+    excluded_first_bars: list[dict[str, str]],
 ) -> CoinSeries | None:
     """Build one coin's USDT series, or None if no rows at all."""
     code = frame_code(cmc_symbol)
@@ -294,9 +346,15 @@ def _build_coin_series(
             base = row.binance_base.strip().upper()
             usdt_pair = f"{base}USDT"
             btc_pair = f"{base}BTC" if base != "BTC" else None
-            usdt_bar = pair_bars.get(usdt_pair, {}).get(day)
+            usdt_bar = _bar_if_not_first(
+                usdt_pair, day, pair_bars, first_bar_dates, excluded_first_bars
+            )
             btc_bar = (
-                pair_bars.get(btc_pair, {}).get(day) if btc_pair is not None else None
+                _bar_if_not_first(
+                    btc_pair, day, pair_bars, first_bar_dates, excluded_first_bars
+                )
+                if btc_pair is not None
+                else None
             )
             if usdt_bar is not None or btc_bar is not None:
                 bases_with_data.append((base, usdt_bar, btc_bar))
@@ -547,6 +605,7 @@ def build_snapshot(
 
     pair_bars: dict[str, dict[str, RawBar]] = {}
     listing_fetched: dict[str, str] = {}
+    first_bar_dates: dict[str, str | None] = {}
     for pair in sorted(needed_pairs):
         listing = ba.load_pair_listing(cache_dir, pair)
         listing_fetched[pair] = listing.fetched_at_utc
@@ -556,6 +615,11 @@ def build_snapshot(
             from_month=from_month,
             to_month=to_month,
             cutoff_utc=cutoff_utc,
+        )
+        first_bar_dates[pair] = first_bar_date_for_pair(
+            listing_keys=listing.keys,
+            bars_in_range=pair_bars[pair],
+            from_month=from_month,
         )
 
     # Restrict bars to the screening day window (months may include edges).
@@ -567,6 +631,7 @@ def build_snapshot(
     series_by_code: dict[str, CoinSeries] = {}
     coins_with_no_data: list[str] = []
     all_seams: list[Seam] = []
+    excluded_first_bars: list[dict[str, str]] = []
 
     for cmc_symbol, _name, _rank in universe:
         mapped = [r for r in by_symbol.get(cmc_symbol, []) if r.status == "mapped"]
@@ -577,7 +642,9 @@ def build_snapshot(
             cmc_symbol,
             mapped,
             pair_bars=pair_bars,
+            first_bar_dates=first_bar_dates,
             days=days,
+            excluded_first_bars=excluded_first_bars,
         )
         if series is None:
             coins_with_no_data.append(cmc_symbol)
@@ -586,6 +653,13 @@ def build_snapshot(
         all_seams.extend(series.seams)
 
     coins_with_no_data = sorted(coins_with_no_data)
+    # Deduplicate exclusions (same pair/day can be seen once per coin path) and sort.
+    excluded_unique = {
+        (item["date"], item["pair"]): item for item in excluded_first_bars
+    }
+    excluded_first_bars = [
+        excluded_unique[key] for key in sorted(excluded_unique)
+    ]
 
     temp_dir = target.parent / f".{target.name}.{os.getpid()}.tmp"
     if temp_dir.exists():
@@ -656,6 +730,7 @@ def build_snapshot(
                 code: series.gaps for code, series in sorted(series_by_code.items())
             },
             "seams": [_seam_to_dict(s) for s in all_seams],
+            "excluded_first_bars": excluded_first_bars,
             "coins_with_no_data": coins_with_no_data,
         }
 

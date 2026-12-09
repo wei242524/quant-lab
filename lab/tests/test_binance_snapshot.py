@@ -69,9 +69,26 @@ def _write_month_zip(
     return key
 
 
-def _save_listing(cache_dir: Path, pair: str, keys: list[str]) -> None:
+def _save_listing(
+    cache_dir: Path,
+    pair: str,
+    keys: list[str],
+    *,
+    listed_before_range: bool = True,
+    prior_month: str = "2017-01",
+) -> None:
+    """Store a listing. By default prepend an earlier month so the pair's first
+    bar is outside the snapshot range (existing tests expect full-day bars).
+    """
+    full = list(keys)
+    if listed_before_range and keys:
+        prior_key = (
+            f"data/spot/monthly/klines/{pair}/1d/{pair}-1d-{prior_month}.zip"
+        )
+        if prior_key not in full:
+            full = [prior_key, *full]
     ba.save_pair_listing(
-        cache_dir, pair, keys, fetched_at_utc="2020-01-02T03:04:05Z"
+        cache_dir, pair, full, fetched_at_utc="2020-01-02T03:04:05Z"
     )
 
 
@@ -656,3 +673,285 @@ def test_output_passes_frozen_loaders(tmp_path: Path) -> None:
     assert ref is not None
     assert ref.ticker == "BTC-USDT"
     assert not ref.prices.empty
+
+
+def test_usdt_listing_day_uses_btc_conversion_seam_on_next_day(tmp_path: Path) -> None:
+    """USDT first bar on D is skipped; BTC conversion used; seam on D+1."""
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days, price=10.0)
+
+    # BTC pair trades all days (listed before range).
+    btc_lines = [
+        _bar_line(day, o=0.2, h=0.21, low=0.19, c=0.2, quote_vol=3.0) for day in days
+    ]
+    btc_key = _write_month_zip(cache, "AAABTC", 2018, 1, btc_lines)
+    _save_listing(cache, "AAABTC", [btc_key], listed_before_range=True)
+
+    # USDT lists on day 3 (first bar = 2018-01-03).
+    usdt_lines = [
+        _bar_line((2018, 1, d), o=5.0, h=5.1, low=4.9, c=5.0, quote_vol=9.0)
+        for d in (3, 4, 5)
+    ]
+    usdt_key = _write_month_zip(cache, "AAAUSDT", 2018, 1, usdt_lines)
+    _save_listing(cache, "AAAUSDT", [usdt_key], listed_before_range=False)
+
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (99, "Asset A", "AAA")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        [
+            "1,BTC,Bitcoin,BTC,,,mapped,ok",
+            "99,AAA,Asset A,AAA,,,mapped,ok",
+        ],
+    )
+    result = bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    text = (out / "frames" / "AAA-USDT.csv").read_text(encoding="utf-8")
+    by_date = {ln.split(",")[0]: ln for ln in text.splitlines()[1:] if ln}
+    # Day 3: USDT excluded -> BTC conversion
+    assert by_date["2018-01-03"].split(",")[1] == repr(0.2 * 10.0)
+    # Day 4: USDT used
+    assert by_date["2018-01-04"].split(",")[1] == repr(5.0)
+    seams = {(s.previous_pair, s.new_pair, s.date) for s in result.seams}
+    assert ("AAABTC", "AAAUSDT", "2018-01-04") in seams
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert {"pair": "AAAUSDT", "date": "2018-01-03"} in manifest["provenance"][
+        "excluded_first_bars"
+    ]
+
+
+def test_successor_ticker_first_bar_becomes_gap(tmp_path: Path) -> None:
+    """STRAX-style: first bar on D with no other source -> no row on D, gap +1."""
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days)
+
+    old_key = _write_month_zip(
+        cache,
+        "STRATUSDT",
+        2018,
+        1,
+        [
+            _bar_line((2018, 1, d), o=1.0, h=1.1, low=0.9, c=1.0, quote_vol=1.0)
+            for d in (1, 2)
+        ],
+    )
+    new_key = _write_month_zip(
+        cache,
+        "STRAXUSDT",
+        2018,
+        1,
+        [
+            _bar_line((2018, 1, d), o=2.0, h=2.1, low=1.9, c=2.0, quote_vol=1.0)
+            for d in (3, 4, 5)
+        ],
+    )
+    _save_listing(cache, "STRATUSDT", [old_key], listed_before_range=True)
+    _save_listing(cache, "STRATBTC", [], listed_before_range=False)
+    _save_listing(cache, "STRAXUSDT", [new_key], listed_before_range=False)
+    _save_listing(cache, "STRAXBTC", [], listed_before_range=False)
+
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (29, "Stratis", "STRAT")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        [
+            "1,BTC,Bitcoin,BTC,,,mapped,ok",
+            "29,STRAT,Stratis,STRAT,2018-01-01,2018-01-02,mapped,ok",
+            "29,STRAT,Stratis,STRAX,2018-01-03,,mapped,ok",
+        ],
+    )
+    result = bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    text = (out / "frames" / "STRAT-USDT.csv").read_text(encoding="utf-8")
+    dates = [ln.split(",")[0] for ln in text.splitlines()[1:] if ln]
+    assert "2018-01-03" not in dates
+    assert dates[0] == "2018-01-01"
+    assert "2018-01-04" in dates
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    gaps = manifest["provenance"]["gaps"]["STRAT-USDT"]
+    assert "2018-01-03" in gaps
+    assert result.gap_counts["STRAT-USDT"] >= 1
+
+
+def test_coin_very_first_binance_bar_excluded(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days)
+    lines = [
+        _bar_line(day, o=1.0, h=1.1, low=0.9, c=1.0, quote_vol=1.0) for day in days
+    ]
+    key = _write_month_zip(cache, "ETHUSDT", 2018, 1, lines)
+    _save_listing(cache, "ETHUSDT", [key], listed_before_range=False)
+    _save_listing(cache, "ETHBTC", [], listed_before_range=False)
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (2, "Ethereum", "ETH")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        ["1,BTC,Bitcoin,BTC,,,mapped,ok", "2,ETH,Ethereum,ETH,,,mapped,ok"],
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    text = (out / "frames" / "ETH-USDT.csv").read_text(encoding="utf-8")
+    dates = [ln.split(",")[0] for ln in text.splitlines()[1:] if ln]
+    assert dates[0] == "2018-01-02"
+    assert "2018-01-01" not in dates
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert {"pair": "ETHUSDT", "date": "2018-01-01"} in manifest["provenance"][
+        "excluded_first_bars"
+    ]
+
+
+def test_listed_before_range_excludes_nothing_no_outrange_zip_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days)
+    lines = [
+        _bar_line(day, o=1.0, h=1.1, low=0.9, c=1.0, quote_vol=1.0) for day in days
+    ]
+    key = _write_month_zip(cache, "ETHUSDT", 2018, 1, lines)
+    _save_listing(cache, "ETHUSDT", [key], listed_before_range=True)
+    _save_listing(cache, "ETHBTC", [], listed_before_range=False)
+
+    read_keys: list[str] = []
+    real_dl = ba.download_zip_verified
+
+    def tracking_dl(k: str, cache_dir: Path, **kwargs):  # noqa: ANN003
+        read_keys.append(k)
+        return real_dl(k, cache_dir, **kwargs)
+
+    monkeypatch.setattr(ba, "download_zip_verified", tracking_dl)
+    monkeypatch.setattr(bs.ba, "download_zip_verified", tracking_dl)
+
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (2, "Ethereum", "ETH")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        ["1,BTC,Bitcoin,BTC,,,mapped,ok", "2,ETH,Ethereum,ETH,,,mapped,ok"],
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    assert all("2017-01" not in k for k in read_keys)
+    text = (out / "frames" / "ETH-USDT.csv").read_text(encoding="utf-8")
+    dates = [ln.split(",")[0] for ln in text.splitlines()[1:] if ln]
+    assert dates[0] == "2018-01-01"
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["provenance"]["excluded_first_bars"] == []
+
+
+def test_excluded_first_bars_sorted(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    out = tmp_path / "snap"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days)
+    for pair, start_day in [("ZZZUSDT", 1), ("ETHUSDT", 2)]:
+        lines = [
+            _bar_line((2018, 1, d), o=1.0, h=1.1, low=0.9, c=1.0, quote_vol=1.0)
+            for d in range(start_day, 6)
+        ]
+        key = _write_month_zip(cache, pair, 2018, 1, lines)
+        _save_listing(cache, pair, [key], listed_before_range=False)
+        _save_listing(cache, pair.replace("USDT", "BTC"), [], listed_before_range=False)
+
+    universe = _write_universe(
+        tmp_path / "u.csv",
+        [
+            (1, "Bitcoin", "BTC"),
+            (2, "Ethereum", "ETH"),
+            (99, "Zed", "ZZZ"),
+        ],
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        [
+            "1,BTC,Bitcoin,BTC,,,mapped,ok",
+            "2,ETH,Ethereum,ETH,,,mapped,ok",
+            "99,ZZZ,Zed,ZZZ,,,mapped,ok",
+        ],
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    excluded = manifest["provenance"]["excluded_first_bars"]
+    assert excluded == sorted(excluded, key=lambda x: (x["date"], x["pair"]))
+    assert excluded[0]["date"] == "2018-01-01"
+    assert excluded[0]["pair"] == "ZZZUSDT"
+    assert any(e["pair"] == "ETHUSDT" and e["date"] == "2018-01-02" for e in excluded)
+
+
+def test_two_builds_still_byte_identical_with_exclusions(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    out1 = tmp_path / "snap1"
+    out2 = tmp_path / "snap2"
+    policy = _policy_short()
+    days = [(2018, 1, d) for d in range(1, 6)]
+    _seed_btcusdt(cache, days)
+    lines = [
+        _bar_line(day, o=1.0, h=1.1, low=0.9, c=1.0, quote_vol=1.0) for day in days
+    ]
+    key = _write_month_zip(cache, "ETHUSDT", 2018, 1, lines)
+    _save_listing(cache, "ETHUSDT", [key], listed_before_range=False)
+    _save_listing(cache, "ETHBTC", [], listed_before_range=False)
+    universe = _write_universe(
+        tmp_path / "u.csv", [(1, "Bitcoin", "BTC"), (2, "Ethereum", "ETH")]
+    )
+    smap = _write_map(
+        tmp_path / "m.csv",
+        ["1,BTC,Bitcoin,BTC,,,mapped,ok", "2,ETH,Ethereum,ETH,,,mapped,ok"],
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out1,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    bs.build_snapshot(
+        cache_dir=cache,
+        output_dir=out2,
+        policy=policy,
+        universe_path=universe,
+        symbol_map_path=smap,
+    )
+    assert bs._dir_file_map(out1) == bs._dir_file_map(out2)
