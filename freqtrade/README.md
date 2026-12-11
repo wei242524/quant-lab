@@ -40,3 +40,30 @@ pip install freqtrade
 - Parameter search: `freqtrade hyperopt --config config.json --strategy EmaCross
   --hyperopt-loss SharpeHyperOptLossDaily --spaces buy --timerange 20200101-20240101 -e 200`
   (in-sample only).
+
+## MomentumRotation (top-30 coins, survivorship free)
+
+Port of `lab/strategies/pipeline-rotation` to the full universe: the CMC
+2017-12-31 top 30 that traded on Binance (28 coins, delisted ones included).
+Every Monday, rank coins by 28-day return and hold the top N
+(N = `--max-open-trades`); sell a coin only when it leaves the top N.
+
+```bash
+# 1. Build the snapshot with the existing quant-lab tools (from repo root)
+python -m lab.research.binance_archive download --from 2017-10 --to 2022-12
+PYTHONPATH=agent python -m lab.research.binance_snapshot build
+
+# 2. Convert it for Freqtrade
+cd freqtrade
+python snapshot_to_feather.py \
+    ~/.vibe-trading/runs/_snapshots/binance_1d_2017-10-10_2022-12-30 \
+    user_data/data_rotation/binance
+
+# 3. Backtest the screening zone (0.5% fee per side, as in lab/screening/policy.py)
+python backtest_offline.py backtesting --config config-rotation.json \
+    --datadir user_data/data_rotation/binance --strategy MomentumRotation \
+    --timerange 20180101-20221231 --max-open-trades 3 --cache none
+```
+
+`backtest_offline.py` is needed because delisted pairs are no longer listed
+by the Binance API, and Freqtrade would otherwise drop them.
