@@ -79,3 +79,22 @@ fees 0.5%/side policy and 0.15%/side). Added:
   margin is assumed sufficient (no liquidation modelled).
 - Random benchmark is hedged the same way. Pass rule unchanged: Sharpe above
   BTC buy-and-hold and >= 10 round trips; OOS once only if IS passes.
+
+## Results, config 2 in-sample (run 2026-12-11) — FAIL
+
+Full output: [funding/results_h1_cfg2_is.md](funding/results_h1_cfg2_is.md).
+Engine check: config 1 reproduced exactly with the hedge off, and every
+hedged trade was recomputed independently (both legs, fees, funding).
+
+| fee | return | Sharpe | max DD | mean trade | random hedged median (return / Sharpe) |
+|---|---|---|---|---|---|
+| policy 0.5%/side | -85.3% | -0.64 | 91.7% | -1.09% | -96.0% / -1.52 |
+| 0.15%/side | -17.0% | 0.16 | 68.5% | +0.32% | -77.7% / -0.59 |
+| BTC hold | +868.7% | 1.14 | 76.7% | | |
+
+**Verdict:** fails badly; OOS not run. Removing beta leaves a relative edge
+of roughly +1.4% per trade over a random hedged mid-cap, but a random
+mid-cap minus BTC loses ~2-3% per week here (alts underperformed BTC
+2022-2024), and four fee legs (2% round trip at policy) eat the rest.
+2 of 3 configs used. Recommendation: do not spend config 3; the idea has
+no realistic path to beat BTC buy-and-hold on Sharpe.

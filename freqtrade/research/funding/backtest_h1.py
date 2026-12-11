@@ -1,4 +1,4 @@
-"""Backtest H1: mid-cap negative-funding long (config 1).
+"""Backtest H1: mid-cap negative-funding long (config 1; --hedge = config 2).
 
 Rules are pre-registered in ../funding-h1-negative-funding-long.md.
 A small event-driven engine on the 8h panel (Freqtrade is not used here
@@ -6,7 +6,7 @@ because funding-rate history and delisted perps need the custom panel).
 
 Usage:
     python backtest_h1.py --panel panel.parquet --start 2020-01-01 \
-        --end 2024-03-31 --out results_h1_is.md [--seeds 200]
+        --end 2024-03-31 --out results_h1_is.md [--seeds 200] [--hedge]
 """
 import argparse
 import os
@@ -41,33 +41,43 @@ def load(panel_path):
     return op, fu_alive, mid, signal
 
 
-def run(op, fu, signal, fee, pick=None, rng=None, mid=None, counts=None, log=None):
+def run(op, fu, signal, fee, pick=None, rng=None, mid=None, counts=None,
+        log=None, hedge=False):
     """Simulate the slot engine. Returns (daily equity, trades, entry counts).
 
     pick=None: strategy entries from `signal` (lowest funding first).
     pick='random': at each t, enter counts[t] random symbols from `mid`.
+    hedge=True: pair each long with an equal-notional BTCUSDT perp short
+    opened and closed at the same bars (config 2).
     """
     px = op.ffill().values  # flat last price after a perp disappears
     f = fu.fillna(0.0).values
     sig = signal.values
     midv = mid.values if mid is not None else None
+    b = op.columns.get_loc("BTCUSDT")
     T, S = px.shape
-    cash, pos = 1.0, {}  # sym -> [qty, exit_bar, entry_cost, funding_paid]
+    # sym -> [qty, exit_bar, entry_cost, other_cash_out, hedge_qty, hedge_entry_px]
+    cash, pos = 1.0, {}
+
+    def mtm(t):
+        return sum(v[0] * px[t, s] + v[4] * (v[5] - px[t, b]) for s, v in pos.items())
+
     eq = np.empty(T)
     trades, n_entries = [], np.zeros(T, dtype=int)
     for t in range(T):
         # 1. funding settled at t for positions held over (t-8h, t]
         for s, v in pos.items():
-            pay = v[0] * px[t, s] * f[t, s]
+            pay = v[0] * px[t, s] * f[t, s] - v[4] * px[t, b] * f[t, b]
             cash -= pay
             v[3] += pay
         # 2. exits
         for s in [s for s, v in pos.items() if v[1] == t]:
-            q, _, cost, paid = pos.pop(s)
+            q, _, cost, other, hq, hpx = pos.pop(s)
             proceeds = q * px[t, s] * (1 - fee)
-            cash += proceeds
-            trades.append((proceeds - paid) / cost - 1)
-        equity = cash + sum(q * px[t, s] for s, (q, _, _, _) in pos.items())
+            hpnl = hq * (hpx - px[t, b]) - hq * px[t, b] * fee
+            cash += proceeds + hpnl
+            trades.append((proceeds + hpnl - other) / cost - 1)
+        equity = cash + mtm(t)
         # 3. entries
         if t + HOLD < T:
             if pick is None:
@@ -83,13 +93,19 @@ def run(op, fu, signal, fee, pick=None, rng=None, mid=None, counts=None, log=Non
                 slot = min(equity / SLOTS, cash)
                 if slot <= 0:
                     break
-                q = slot / (1 + fee) / px[t, s]
+                notional = slot / (1 + fee)
+                q = notional / px[t, s]
                 cash -= slot
-                pos[s] = [q, t + HOLD, slot, 0.0]
+                hq, other = 0.0, 0.0
+                if hedge:
+                    hq = notional / px[t, b]
+                    other = notional * fee  # short-leg entry fee
+                    cash -= other
+                pos[s] = [q, t + HOLD, slot, other, hq, px[t, b]]
                 if log is not None:
                     log.append((s, t))
                 n_entries[t] += 1
-        eq[t] = cash + sum(q * px[t, s] for s, (q, _, _, _) in pos.items())
+        eq[t] = cash + mtm(t)
     eq = pd.Series(eq, index=op.index)
     return eq[eq.index.hour == 0], np.array(trades), n_entries
 
@@ -108,6 +124,7 @@ def main():
     ap.add_argument("--end", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seeds", type=int, default=200)
+    ap.add_argument("--hedge", action="store_true", help="config 2: BTC-hedged")
     args = ap.parse_args()
 
     op, fu, mid, signal = load(args.panel)
@@ -122,19 +139,20 @@ def main():
 
     L = []
     w = L.append
-    w(f"# H1 config 1 results, {args.start} .. {args.end}\n")
+    w(f"# H1 config {2 if args.hedge else 1} results, {args.start} .. {args.end}\n")
     w(f"BTC buy-and-hold: return {b_ret:+.1%}, Sharpe {b_sh:.2f}, max DD {b_dd:.1%}\n")
     w("| fee | return | Sharpe | max DD | trades | win rate | mean trade | "
       "random median return | random median Sharpe | strategy Sharpe pct vs random | pass |")
     w("|---|---|---|---|---|---|---|---|---|---|---|")
     yearly = {}
     for fname, fee in FEES.items():
-        daily, tr, counts = run(op, fu, signal, fee)
+        daily, tr, counts = run(op, fu, signal, fee, hedge=args.hedge)
         ret, sh, dd = stats(daily)
         rs = []
         for seed in range(args.seeds):
             rng = np.random.default_rng(seed)
-            d2, _, _ = run(op, fu, signal, fee, pick="random", rng=rng, mid=mid, counts=counts)
+            d2, _, _ = run(op, fu, signal, fee, pick="random", rng=rng, mid=mid, counts=counts,
+                           hedge=args.hedge)
             rs.append(stats(d2)[:2])
         rs = np.array(rs)
         pct = (rs[:, 1] < sh).mean()
