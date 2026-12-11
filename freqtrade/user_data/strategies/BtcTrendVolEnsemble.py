@@ -20,7 +20,7 @@ research/btc_trend_vol/reconcile.py even on days with no trade.
 import csv
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 import numpy as np
 from pandas import DataFrame
@@ -122,7 +122,7 @@ class BtcTrendVolEnsemble(IStrategy):
     def _log_signal(self, dataframe: DataFrame, pair: str) -> None:
         last = dataframe.iloc[-1]
         row = {
-            "logged_at_utc": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            "logged_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
             "candle_date": last["date"].strftime("%Y-%m-%d"),
             "pair": pair,
             "close": f"{last['close']:.2f}",
