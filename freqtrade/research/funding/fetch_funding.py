@@ -76,7 +76,11 @@ def main():
     ap.add_argument("--end", default="2024-03")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--quote", default="USDT")
+    ap.add_argument("--spot", action="store_true",
+                    help="fetch spot 8h klines for the spot pairs matching the perps")
     args = ap.parse_args()
+    if args.spot:
+        return fetch_spot(args)
 
     base = "data/futures/um/monthly/"
     sym_prefixes, _ = s3_list(base + "fundingRate/")
@@ -114,6 +118,37 @@ def main():
             n += r
             if i % 1000 == 0:
                 print(f"{i}/{len(jobs)}", file=sys.stderr)
+    print(f"downloaded {n} new files", file=sys.stderr)
+
+
+def spot_name(perp):
+    """Map a perp symbol to its spot pair and the perp/spot price multiplier."""
+    for pre, mult in (("1000000", 1000000), ("1000", 1000)):
+        if perp.startswith(pre):
+            return perp[len(pre):], mult
+    return perp, 1
+
+
+def fetch_spot(args):
+    perps, _ = s3_list("data/futures/um/monthly/klines/")
+    perps = sorted(p.rstrip("/").split("/")[-1] for p in perps)
+    perps = [s for s in perps if s.endswith(args.quote) and "_" not in s]
+    spots = sorted({spot_name(p)[0] for p in perps})
+
+    def list_sym(sym):
+        _, keys = s3_list(f"data/spot/monthly/klines/{sym}/8h/", delimiter=False)
+        return [k for k in keys
+                if k.endswith(".zip") and month_of(k) and month_of(k) <= args.end]
+
+    jobs = []
+    with cf.ThreadPoolExecutor(args.workers) as ex:
+        for keys in ex.map(list_sym, spots):
+            jobs += keys
+    print(f"{len(spots)} spot names checked, {len(jobs)} files", file=sys.stderr)
+    out = os.path.join(args.out, "spot8h")
+    os.makedirs(out, exist_ok=True)
+    with cf.ThreadPoolExecutor(args.workers) as ex:
+        n = sum(ex.map(lambda k: fetch_one(k, out), jobs))
     print(f"downloaded {n} new files", file=sys.stderr)
 
 
