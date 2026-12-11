@@ -1,0 +1,73 @@
+"""Build an 8h panel (symbol x time) of price, quote volume and funding.
+
+Input: the raw directory written by fetch_funding.py.
+Output: a parquet file with one row per (symbol, t) where t is an 8h
+boundary (00/08/16 UTC):
+    open      perp open price of the 8h bar starting at t
+    qvol      quote volume (USDT) of the 8h bar starting at t
+    funding   sum of funding rates settled in (t - 8h, t]  (per-8h units;
+              symbols with 4h/1h intervals are summed into the 8h window)
+
+Usage:
+    python build_panel.py --raw /path/to/raw --out panel.parquet
+"""
+import argparse
+import glob
+import os
+
+import pandas as pd
+
+H8 = 8 * 3600 * 1000
+
+
+def read_klines(path):
+    df = pd.read_csv(path, header=None)
+    if not str(df.iloc[0, 0]).isdigit():
+        df = df.iloc[1:]
+    df = df.iloc[:, [0, 1, 7]]
+    df.columns = ["t", "open", "qvol"]
+    return df.astype({"t": "int64", "open": "float64", "qvol": "float64"})
+
+
+def read_funding(path):
+    df = pd.read_csv(path)
+    df = df.rename(columns={"calc_time": "ct", "last_funding_rate": "rate"})
+    return df[["ct", "rate"]]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    kl = {}
+    for p in glob.glob(os.path.join(args.raw, "klines8h", "*.csv")):
+        sym = os.path.basename(p).split("-8h-")[0]
+        kl.setdefault(sym, []).append(read_klines(p))
+    fr = {}
+    for p in glob.glob(os.path.join(args.raw, "fundingRate", "*.csv")):
+        sym = os.path.basename(p).split("-fundingRate-")[0]
+        fr.setdefault(sym, []).append(read_funding(p))
+
+    out = []
+    for sym in sorted(set(kl) & set(fr)):
+        k = pd.concat(kl[sym]).drop_duplicates("t").sort_values("t")
+        f = pd.concat(fr[sym]).drop_duplicates("ct").sort_values("ct")
+        # A settlement at ct belongs to the 8h window ending at ceil(ct / 8h).
+        # Timestamps carry a few ms of jitter, so round to the second first.
+        ct = (f["ct"] // 1000) * 1000
+        f["t"] = ((ct + H8 - 1) // H8) * H8
+        fs = f.groupby("t")["rate"].sum()
+        k = k.set_index("t")
+        k["funding"] = fs.reindex(k.index)
+        k["symbol"] = sym
+        out.append(k.reset_index())
+    panel = pd.concat(out, ignore_index=True)
+    panel["t"] = pd.to_datetime(panel["t"], unit="ms", utc=True)
+    panel.to_parquet(args.out, index=False)
+    print(panel.shape, panel["symbol"].nunique(), panel["t"].min(), panel["t"].max())
+
+
+if __name__ == "__main__":
+    main()
