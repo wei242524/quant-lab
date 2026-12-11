@@ -68,4 +68,30 @@ perp prices, funding and fees (match within float tolerance).
   liquidation loss is the gross margin forfeited, which is mostly offset
   by the spot leg's gain.
 
-Next: OOS 2024-04-01..2026-11-30, run once.
+
+## Results, config 1 out-of-sample 2024-04-01..2026-11-30 (run once) — FAIL
+
+Full output: [funding/results_h2_oos.md](funding/results_h2_oos.md).
+Same engine and rules, no change after IS. The IS part of the extended
+panel matches the IS panel exactly. All 176 OOS trades recomputed
+independently (match).
+
+| fee | return | Sharpe | max DD | trades | median hold | liquidations |
+|---|---|---|---|---|---|---|
+| policy 0.5%/side | -11.5% | -0.31 | 17.6% | 176 | 4.7 days | 45 |
+| 0.15%/side | +1.8% | 0.11 | 15.3% | 176 | 4.7 days | 45 |
+| BTC hold | -15.9% | 0.08 | 53.0% | | | |
+
+**Verdict: fails at the policy fee** (Sharpe -0.31 < BTC 0.08). At
+0.15%/side it edges BTC (0.11 vs 0.08) but makes +1.8% in 2.7 years, which
+is not a strategy worth running.
+
+Why it broke: high-funding episodes after 2024 are short (median hold 4.7
+days vs 21 in IS) and mostly in small, newly listed coins, so funding
+collected per trade (total +0.12 of equity) is below the four-leg fees
+(-0.20 at policy). Liquidations moved to small caps that spiked (HIFI four
+times in four days), each followed by re-entry and another set of fees.
+
+Status: config 1 used (IS pass, OOS fail). Configs 2-3 remain on paper,
+but any change made now would be shaped by having seen the OOS result, so
+the OOS window is no longer clean for this idea. Recommendation: reject.

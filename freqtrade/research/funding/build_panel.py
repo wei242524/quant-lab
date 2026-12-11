@@ -32,14 +32,19 @@ def read_klines(path):
         df = df.iloc[1:]
     df = df.iloc[:, [0, 1, 2, 7]]
     df.columns = ["t", "open", "high", "qvol"]
-    return df.astype({"t": "int64", "open": "float64", "high": "float64",
-                      "qvol": "float64"})
+    df = df.astype({"t": "int64", "open": "float64", "high": "float64",
+                    "qvol": "float64"})
+    # Spot archives switched to microsecond timestamps in 2025.
+    df.loc[df["t"] > 10**14, "t"] //= 1000
+    return df
 
 
 def read_funding(path):
     df = pd.read_csv(path)
     df = df.rename(columns={"calc_time": "ct", "last_funding_rate": "rate"})
-    return df[["ct", "rate"]]
+    df = df[["ct", "rate"]].copy()
+    df.loc[df["ct"] > 10**14, "ct"] //= 1000
+    return df
 
 
 def main():
