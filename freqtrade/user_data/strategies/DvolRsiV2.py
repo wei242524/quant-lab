@@ -20,13 +20,15 @@ WINDOW_HOURS = 90 * 24
 
 
 class DvolRsiV2(DvolRsi):
+    dvol_quantile = 0.8
+
     # 200 daily bars = 1200 4h candles before the first signal.
     startup_candle_count = 1210
 
     def _dvol_4h(self) -> pd.Series:
         if not hasattr(self, "_dvol_cache"):
             dvol = pd.read_feather(DVOL_FILE).set_index("date")["close"]
-            q80 = dvol.rolling(WINDOW_HOURS, min_periods=WINDOW_HOURS).quantile(0.8)
+            q80 = dvol.rolling(WINDOW_HOURS, min_periods=WINDOW_HOURS).quantile(self.dvol_quantile)
             frame = pd.DataFrame({"dvol": dvol, "dvol_q80": q80})
             self._dvol_cache = frame.resample("4h", label="left", closed="left").last()
         return self._dvol_cache
@@ -51,3 +53,10 @@ class DvolRsiV2(DvolRsi):
         )
         dataframe.loc[cond, "enter_long"] = 1
         return dataframe
+
+
+class DvolRsiV3(DvolRsiV2):
+    """Config 3: looser entry (RSI(14) < 35, DVOL above its 90-day 70th percentile)."""
+
+    rsi_entry = 35
+    dvol_quantile = 0.7
