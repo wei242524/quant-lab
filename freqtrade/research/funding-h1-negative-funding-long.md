@@ -92,9 +92,12 @@ hedged trade was recomputed independently (both legs, fees, funding).
 | 0.15%/side | -17.0% | 0.16 | 68.5% | +0.32% | -77.7% / -0.59 |
 | BTC hold | +868.7% | 1.14 | 76.7% | | |
 
-**Verdict:** fails badly; OOS not run. Removing beta leaves a relative edge
-of roughly +1.4% per trade over a random hedged mid-cap, but a random
-mid-cap minus BTC loses ~2-3% per week here (alts underperformed BTC
-2022-2024), and four fee legs (2% round trip at policy) eat the rest.
+**Verdict:** fails badly; OOS not run. Removing beta leaves a relative
+edge of about +1.25% per trade over a random hedged mid-cap (mean trade
+-1.09% vs -2.34% at 0.5%/side, +0.32% vs -0.94% at 0.15%/side; 30 random
+seeds). But the hedged trade only earns about +0.9% per week before fees,
+while four fee legs cost 2.0% per round trip at the policy fee (0.6% at
+0.15%/side), and a random mid-cap minus BTC loses ~0.3% per week before fees
+(alts lagged BTC in this window).
 2 of 3 configs used. Recommendation: do not spend config 3; the idea has
 no realistic path to beat BTC buy-and-hold on Sharpe.
