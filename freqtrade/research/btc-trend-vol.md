@@ -25,3 +25,19 @@ Costs follow [../POLICY.md](../POLICY.md): BTC is large tier, 0.15% per side.
   out-of-sample 2024-01-01..2026-12-01, once, only if IS passes.
 - Pass: Sharpe (sqrt 365, daily mark-to-market) above BTC buy-and-hold and
   at least 10 round trips. Max drawdown is reported next to BTC's.
+
+## Results, config 1 in-sample (run 2026-12-11) — PASS by a hair
+
+Script: `btc_trend_vol/backtest.py`; output: [btc_trend_vol/results_is.md](btc_trend_vol/results_is.md).
+BTC hold here (+487.7%) matches the earlier EmaCross run (+486%).
+
+| | return | Sharpe | max DD |
+|---|---|---|---|
+| strategy | +195.2% | 1.0019 | 45.5% |
+| BTC hold | +487.7% | 1.0018 | 76.6% |
+
+14 round trips, 71 trades incl. rebalances, turnover 25x equity (~3.8%
+total cost), mean weight 0.42. The Sharpe is a tie in practice (0.0001
+above BTC); the rule says above, so it passes and OOS runs once.
+Drawdown is 31 points smaller than BTC's, the stated goal; the return is
+lower because the strategy holds 42% BTC on average.
