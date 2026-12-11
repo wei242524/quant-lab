@@ -41,3 +41,22 @@ total cost), mean weight 0.42. The Sharpe is a tie in practice (0.0001
 above BTC); the rule says above, so it passes and OOS runs once.
 Drawdown is 31 points smaller than BTC's, the stated goal; the return is
 lower because the strategy holds 42% BTC on average.
+
+## Results, config 1 out-of-sample 2024-01-01..2026-12-01 (run once) — PASS
+
+Output: [btc_trend_vol/results_oos.md](btc_trend_vol/results_oos.md). No change
+after IS. BTC hold here (+41.0%) matches the earlier EmaCross OOS run.
+
+| | return | Sharpe | max DD |
+|---|---|---|---|
+| strategy | +59.3% | 0.67 | 24.6% |
+| BTC hold | +41.0% | 0.48 | 53.0% |
+
+15 round trips, 52 trades, mean weight 0.53. By year: 2024 +75% (BTC
++121%), 2025 -11.5% (BTC -6.3%), 2026 to Nov +2.8% (BTC -32%).
+
+**Verdict: first idea to pass both IS and OOS** (config 1 of 3, no other
+configs spent). Caveats: the IS Sharpe was only a tie with BTC, and most of
+the OOS edge comes from sitting out the 2026 decline, so the result rests
+on a handful of trend exits (15 per window). Its value is mainly the
+halved drawdown at similar risk-adjusted return, not higher return.
