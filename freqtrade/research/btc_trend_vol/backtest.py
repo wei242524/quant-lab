@@ -21,6 +21,15 @@ COST = 0.0015  # large tier, POLICY.md
 
 
 def load(raw):
+    """Load BTCUSDT daily closes; fails if any day is missing."""
+    s = load_any(raw)
+    full = pd.date_range(s.index[0], s.index[-1], freq="1D")
+    assert s.index.equals(full), "missing daily candles"
+    return s
+
+
+def load_any(raw):
+    """Load BTCUSDT daily closes from archive CSVs (monthly or daily files)."""
     frames = []
     for p in sorted(glob.glob(os.path.join(raw, "BTCUSDT-1d-*.csv"))):
         df = pd.read_csv(p, header=None)
@@ -33,8 +42,6 @@ def load(raw):
     s = df.drop_duplicates(0).set_index(0)[4].sort_index()
     s.index = pd.to_datetime(s.index, unit="ms", utc=True)
     s.name = "close"
-    full = pd.date_range(s.index[0], s.index[-1], freq="1D")
-    assert s.index.equals(full), "missing daily candles"
     return s
 
 
@@ -44,9 +51,14 @@ def targets(close):
     return (np.minimum(1.0, VOL_TARGET / vol)).where(trend, 0.0)
 
 
-def simulate(close, tgt, start, end):
+def simulate(close, tgt, start, end, drift=False):
     """Close index labels are candle open days; a candle's close is the
-    end of that day. Decide on day d's close, hold over day d+1."""
+    end of that day. Decide on day d's close, hold over day d+1.
+
+    drift=False (config 1 research runs): the weight stays at the last
+    target between trades, i.e. an implicit free daily rebalance.
+    drift=True: the weight drifts with the price between trades, as it
+    does for a real position (and in the Freqtrade version)."""
     c = close.loc[start - pd.Timedelta(days=1): end - pd.Timedelta(days=1)]
     t = tgt.loc[c.index]
     r = c.pct_change().fillna(0.0).values
@@ -55,6 +67,8 @@ def simulate(close, tgt, start, end):
     rebal, entries, exits, turnover = 0, 0, 0, 0.0
     for i in range(len(c)):
         e *= 1 + w * r[i]
+        if drift and w > 0:
+            w = w * (1 + r[i]) / (1 + w * r[i])
         target = t.iloc[i]
         trade = ((target == 0 and w > 0) or (w == 0 and target > 0)
                  or abs(target - w) >= BAND)

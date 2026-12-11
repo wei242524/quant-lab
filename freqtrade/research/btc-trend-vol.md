@@ -91,3 +91,40 @@ Slower trend filters (SMA 250) do worse in OOS. The pre-committed ensemble
 lands close to config 1 with a somewhat smaller IS drawdown, so either is
 a reasonable paper-trading candidate; the grid does not justify picking a
 new winner.
+
+## Freqtrade version (paper trading) — ensemble
+
+jia chose the pre-committed ensemble for paper trading: equal thirds of
+SMA 150/200/250 trend, vol window 30, 40% target, 10pp band, no leverage.
+Strategy `user_data/strategies/BtcTrendVolEnsemble.py`, config
+`config-btc-trend-vol.json`, how-to [../PAPER_TRADING.md](../PAPER_TRADING.md).
+
+Backtest check (`btc_trend_vol/compare_freqtrade.py`, wallet 100,000 USDT,
+0.15%/side, `backtest_offline.py` on Binance archive candles):
+
+| window | research, constant weight | research, drifting weight | same, first trade on the same day as Freqtrade | Freqtrade |
+|---|---|---|---|---|
+| IS 2020-01..2024-01 | +225.5% / 1.089 / 38.8% | +235.2% / 1.109 / 38.2% | +235.2% / 1.109 / 38.2% | +235.3% / 1.108 / 38.2% |
+| OOS 2024-01..2026-12 | +55.0% / 0.657 / 23.8% | +53.0% / 0.639 / 23.8% | +46.6% / 0.591 / 23.8% | +46.6% / 0.590 / 23.8% |
+
+(return / Sharpe / max DD). Freqtrade reproduces the research sim to within
+0.1% of final equity once two modelling details are the same:
+- The research sim kept the weight fixed between trades (an implicit free
+  daily rebalance). A real position drifts with the price; the drifting
+  version is the honest one and the Freqtrade version does this.
+- Freqtrade's first decision uses the first candle of the window, one day
+  later than the research sim. In OOS that one-day shift alone moves the
+  return from +53% to +47%, because the 10pp band makes the trade path
+  depend on where it starts. Treat single-run returns as +/- several points.
+
+Bug found and fixed while checking: Freqtrade sizes a partial sell from a
+negative stake at the average entry price, not at market, so rebalances
+down sold too much after the price had risen. The strategy converts the
+market-value delta before returning it.
+
+Daily reconciliation: in dry run the strategy appends each completed
+candle's sleeves and target to `user_data/logs/btc_trend_vol_signals.csv`;
+`btc_trend_vol/reconcile.py` recomputes them from the Binance public
+archive with the research code (tested: 21 days, 0 mismatches; a planted
+wrong row is flagged). Dry run itself could not be started from the cloud
+(api.binance.com is geo-blocked there); it is meant to run on jia's WSL.
