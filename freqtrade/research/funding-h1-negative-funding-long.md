@@ -62,3 +62,20 @@ holding mid-cap longs is a worse asset than BTC over this window and the
 Possible config 2 (not run, needs jia's call): keep the same entries but
 hedge each position with an equal-notional BTCUSDT perp short, to keep the
 relative edge and drop the mid-cap beta.
+
+## Config 2 (pre-registered 2026-12-11, before running): BTC-hedged
+
+jia approved. Everything in config 1 stays the same (universe, signal,
+entry/exit times, 10 slots, 1/10 equity per long, lowest funding first,
+fees 0.5%/side policy and 0.15%/side). Added:
+
+- At each long entry, open a BTCUSDT perp short with the same notional as
+  the long at entry, and close it at the same bar as the long exit.
+- The short leg pays fees on entry and exit at the same rate as the long,
+  and receives BTC funding x short notional at each settlement (pays when
+  BTC funding < 0). Short P&L is settled in cash at exit and marked to
+  market daily. No rebalancing of the hedge during the 7 days.
+- Gross exposure is up to 2x equity (10 longs + 10 shorts at 1/10 each);
+  margin is assumed sufficient (no liquidation modelled).
+- Random benchmark is hedged the same way. Pass rule unchanged: Sharpe above
+  BTC buy-and-hold and >= 10 round trips; OOS once only if IS passes.
