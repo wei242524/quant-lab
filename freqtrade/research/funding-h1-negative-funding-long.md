@@ -35,3 +35,30 @@ tuned on backtest results.
   strategy, but symbols drawn at random from that time's mid-cap universe
   (not already held); same 7d hold, fees and funding. 200 seeds; report the
   median and where the strategy ranks.
+
+## Results, config 1 in-sample (run 2026-12-11) — FAIL
+
+Script: `funding/backtest_h1.py`, full output: [funding/results_h1_is.md](funding/results_h1_is.md).
+Engine check: every trade return was recomputed independently from prices
+and funding (match within float tolerance); 1,227 trades on 178 symbols,
+6 crossed a delisting.
+
+| fee | return | Sharpe | max DD | trades | mean trade | random mid-cap median (return / Sharpe) | Sharpe rank vs 200 random |
+|---|---|---|---|---|---|---|---|
+| policy 0.5%/side | +58.3% | 0.51 | 83.6% | 1227 | +1.27% | -55.7% / 0.05 | above all 200 |
+| 0.15%/side | +272.0% | 0.79 | 71.3% | 1227 | +1.98% | +4.3% / 0.35 | above all 200 |
+| BTC hold | +868.7% | 1.14 | 76.7% | | | | |
+
+Mean trade is after fees and incl. funding; the median trade is negative
+(returns are right-skewed). By year at policy fee: 2020 +87%, 2021 +71%,
+2022 -75%, 2023 +53%, 2024Q1 +31%.
+
+**Verdict:** fails the screening rule (Sharpe 0.51 < BTC 1.14) at both fee
+levels, so OOS was not run. The signal does carry information *relative to
+other mid caps* (beats every random mid-cap long with the same timing), but
+holding mid-cap longs is a worse asset than BTC over this window and the
+2022 drawdown (-84%) is the same as or worse than BTC's. 1 of 3 configs used.
+
+Possible config 2 (not run, needs jia's call): keep the same entries but
+hedge each position with an equal-notional BTCUSDT perp short, to keep the
+relative edge and drop the mid-cap beta.
