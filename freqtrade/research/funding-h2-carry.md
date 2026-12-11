@@ -43,3 +43,29 @@ position that collects it should beat its four-leg cost.
   buy-and-hold and at least 10 round trips.
 - Reported alongside: P&L split into funding, basis/price, fees and
   liquidation losses; average hold; max drawdown.
+
+## Results, config 1 in-sample (run 2026-12-11) — PASS (narrowly)
+
+Full output: [funding/results_h2_is.md](funding/results_h2_is.md).
+Engine check: all 230 trade returns recomputed independently from spot and
+perp prices, funding and fees (match within float tolerance).
+
+| fee | return | CAGR | Sharpe | max DD | trades | median hold | liquidations |
+|---|---|---|---|---|---|---|---|
+| policy 0.5%/side | +19.3% | +4.2% | 1.17 | 9.6% | 230 | 21 days | 101 |
+| 0.15%/side | +44.6% | +9.1% | 2.53 | 4.7% | 230 | 21 days | 101 |
+| BTC hold | +868.7% | | 1.14 | 76.7% | | | |
+
+- Passes the rule at the policy fee only by 0.03 Sharpe; return is tiny
+  next to BTC. Trades: 2020 86, 2021 80, 2022 3, 2023 52, 2024Q1 9 — it
+  only works in bull/high-funding regimes and sits in cash otherwise.
+- Liquidations are frequent (101 of 230) because positions are held for
+  weeks while alts rally +48%. Since the spot leg rises with the perp, a
+  liquidation costs on average ~2% of the slot beyond the mark (lost
+  buffer, early exit, extra fees), not the whole margin. A trader who tops
+  up margin would avoid most of them; the rules do not allow that.
+- Note on the "funding / liquidation loss" columns of the full output:
+  liquidation loss is the gross margin forfeited, which is mostly offset
+  by the spot leg's gain.
+
+Next: OOS 2024-04-01..2026-11-30, run once.
