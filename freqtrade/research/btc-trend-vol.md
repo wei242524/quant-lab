@@ -60,3 +60,34 @@ configs spent). Caveats: the IS Sharpe was only a tie with BTC, and most of
 the OOS edge comes from sitting out the 2026 decline, so the result rests
 on a handful of trend exits (15 per window). Its value is mainly the
 halved drawdown at similar risk-adjusted return, not higher return.
+
+## Robustness grid (information only, not tuning; run 2026-12-11)
+
+jia approved this check. Config 1 stays the candidate whatever the grid
+shows. Script `btc_trend_vol/robustness.py`, full table
+[btc_trend_vol/robustness.md](btc_trend_vol/robustness.md). Vol target 40%,
+10pp band and 0.15%/side are kept for every cell.
+
+| variant | IS Sharpe | IS return | IS max DD | OOS Sharpe | OOS return | OOS max DD |
+|---|---|---|---|---|---|---|
+| SMA 150 / vol 20 | 1.19 | +280% | 32% | 0.73 | +65% | 24% |
+| SMA 150 / vol 30 | 1.20 | +283% | 31% | 0.70 | +61% | 25% |
+| SMA 150 / vol 60 | 1.38 | +386% | 28% | 0.64 | +53% | 26% |
+| SMA 200 / vol 20 | 1.02 | +204% | 45% | 0.67 | +59% | 25% |
+| **SMA 200 / vol 30 (config 1)** | 1.00 | +195% | 46% | 0.67 | +59% | 25% |
+| SMA 200 / vol 60 | 1.18 | +269% | 42% | 0.59 | +48% | 27% |
+| SMA 250 / vol 20 | 0.97 | +189% | 45% | 0.49 | +36% | 32% |
+| SMA 250 / vol 30 | 0.96 | +184% | 44% | 0.52 | +39% | 29% |
+| SMA 250 / vol 60 | 1.12 | +249% | 43% | 0.40 | +26% | 30% |
+| ensemble SMA 150/200/250, vol 30 | 1.09 | +226% | 39% | 0.66 | +55% | 24% |
+| BTC hold | 1.00 | +488% | 77% | 0.48 | +41% | 53% |
+
+**Reading:** config 1 is not a lucky cell; it sits in the middle of the
+grid. Sharpe roughly matches or beats BTC in IS (7 of 9 cells at or above
+1.00, the two misses are 0.96-0.97) and beats BTC in OOS in 8 of 9 cells
+(the miss is SMA 250 / vol 60 at 0.40). Max drawdown is far below BTC's in
+every cell (28-46% vs 77% IS, 24-32% vs 53% OOS), which is the robust part.
+Slower trend filters (SMA 250) do worse in OOS. The pre-committed ensemble
+lands close to config 1 with a somewhat smaller IS drawdown, so either is
+a reasonable paper-trading candidate; the grid does not justify picking a
+new winner.
