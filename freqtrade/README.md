@@ -67,3 +67,18 @@ python backtest_offline.py backtesting --config config-rotation.json \
 
 `backtest_offline.py` is needed because delisted pairs are no longer listed
 by the Binance API, and Freqtrade would otherwise drop them.
+
+## DvolRsi (BTC/USDT 4h)
+
+Enter when Deribit BTC DVOL > 70 and RSI(14) < 30; exit when RSI(14) > 50
+or at a 10% stop loss. DVOL starts 2021-03-24, so the in-sample period is
+2021-04-01 to 2024-04-01 and the out-of-sample period is 2024-04-01 onward.
+
+```bash
+python fetch_dvol.py
+python backtest_offline.py backtesting --config config.json --strategy DvolRsi \
+    --timerange 20210401-20240401 --fee 0.005 --cache none
+```
+
+(`backtest_offline.py` is only needed where the Binance API is unreachable;
+`freqtrade backtesting ...` works the same otherwise.)
